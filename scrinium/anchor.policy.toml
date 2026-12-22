@@ -1,0 +1,35 @@
+# Scrinium Layer-1 Policy
+# This file controls the write guard behavior for the workspace
+
+# Maximum ratio of lines that can be deleted in a single write operation (0.0 - 1.0)
+# Set to 1.0 to disable delete ratio checking
+max_delete_ratio = 0.5
+
+# Patterns for files that are locked from writing
+# These paths will always be blocked by the Layer-1 write guard
+locked_patterns = [
+  ".env",
+  "*.env",
+  ".env.*",
+  "secrets.local.env",
+  "*.pem",
+  "*.key",
+  "*.crt",
+  "id_rsa*",
+  "id_ed25519*",
+]
+
+# [audit] Section — Layer-2 sidecar configuration
+# These settings control how the anchor-audit JSON-RPC sidecar is invoked.
+# The sidecar runs stdio-based JSON-RPC 2.0 and should not mutate files.
+[audit]
+# Path to the audit sidecar executable (relative to project root or absolute)
+sidecarExecutable = "sidecar/anchor-audit/target/release/anchor-audit.exe"
+# Optional command-line arguments
+sidecarArgs = ["--config", "anchor.policy.toml"]
+# Per-call timeout in milliseconds (default: 1500)
+sidecarTimeoutMs = 1500
+# Failure policy: "fail_closed" or "fail_open"
+sidecarFailPolicy = "fail_closed"
+# Whether to enable the sidecar by default (true) or disable it (false)
+sidecarEnabled = true
