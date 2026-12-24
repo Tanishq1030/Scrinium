@@ -6,6 +6,9 @@ import {
   useState,
 } from "react";
 import Editor, { type Monaco } from "@monaco-editor/react";
+import YggdrasilExplorer, {
+  type WorkspaceNode,
+} from "./components/YggdrasilExplorer";
 import {
   scriniumIpc,
   type WriteVerdict,
@@ -28,14 +31,6 @@ import {
 /* ------------------------------------------------------------------ */
 
 type ActivityTab = "explorer" | "search" | "governance" | "settings";
-
-interface FileNode {
-  name: string;
-  path: string;
-  type: "file" | "folder";
-  children?: FileNode[];
-  expanded?: boolean;
-}
 
 interface OpenTab {
   id: string;
@@ -66,10 +61,13 @@ interface Diagnostic {
 }
 
 /* ------------------------------------------------------------------ */
-/* Mock file tree (replaced by real `list_workspace_files` later)     */
+/* Fallback workspace tree                                             */
+/*                                                                     */
+/* Shown only until `list_workspace_files` resolves (or when the IPC  */
+/* transport is unavailable). Real data comes from Scrinium Core.     */
 /* ------------------------------------------------------------------ */
 
-const MOCK_FILE_TREE: FileNode[] = [
+const MOCK_FILE_TREE: WorkspaceNode[] = [
   {
     name: ".scrinium",
     path: ".scrinium",
@@ -155,7 +153,7 @@ function inferLanguage(filePath: string): string {
   return LANGUAGE_MAP[ext] ?? "plaintext";
 }
 
-function flattenFiles(nodes: FileNode[]): FileNode[] {
+function flattenFiles(nodes: WorkspaceNode[]): WorkspaceNode[] {
   return nodes.flatMap((node) =>
     node.type === "file" ? [node] : flattenFiles(node.children ?? [])
   );
@@ -195,7 +193,7 @@ export default function App() {
   const [replaceQuery, setReplaceQuery] = useState("");
 
   // File & tab state
-  const [fileTree, setFileTree] = useState<FileNode[]>(MOCK_FILE_TREE);
+  const [fileTree, setFileTree] = useState<WorkspaceNode[]>(MOCK_FILE_TREE);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -237,6 +235,10 @@ export default function App() {
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? null,
     [tabs, activeTabId]
+  );
+  const dirtyPaths = useMemo(
+    () => new Set(tabs.filter((t) => t.dirty).map((t) => t.path)),
+    [tabs]
   );
   const isDirty = activeTab ? activeTab.dirty : false;
 
@@ -700,26 +702,42 @@ export default function App() {
                 style={styles.explorerSearch}
               />
             </div>
-            <div style={styles.fileTree}>
-              {explorerFilter.trim()
-                ? flattenFiles(fileTree)
-                    .filter((file) =>
-                      file.path
-                        .toLowerCase()
-                        .includes(explorerFilter.trim().toLowerCase())
-                    )
-                    .map((file) => (
-                      <button
-                        key={file.path}
-                        type="button"
-                        onClick={() => void openFile(file.path)}
-                        style={styles.searchResultItem}
-                      >
-                        {file.path}
-                      </button>
-                    ))
-                : renderFileTree(fileTree)}
-            </div>
+            {explorerFilter.trim() ? (
+              <div style={styles.fileTree}>
+                {flattenFiles(fileTree)
+                  .filter((file) =>
+                    file.path
+                      .toLowerCase()
+                      .includes(explorerFilter.trim().toLowerCase())
+                  )
+                  .map((file) => (
+                    <button
+                      key={file.path}
+                      type="button"
+                      onClick={() => void openFile(file.path)}
+                      style={styles.searchResultItem}
+                    >
+                      {file.path}
+                    </button>
+                  ))}
+              </div>
+            ) : (
+              <YggdrasilExplorer
+                nodes={fileTree}
+                activePath={activeTab?.path ?? null}
+                dirtyPaths={dirtyPaths}
+                onOpen={(path) => void openFile(path)}
+                onContextMenu={(event, node) => {
+                  event.preventDefault();
+                  setContextMenu({
+                    x: event.clientX,
+                    y: event.clientY,
+                    path: node.path,
+                    type: node.type,
+                  });
+                }}
+              />
+            )}
           </div>
         )}
 
@@ -1405,75 +1423,6 @@ export default function App() {
       )}
     </div>
   );
-
-  /* ------------------------------------------------------------------ */
-  /* File Tree Renderer                                                 */
-  /* ------------------------------------------------------------------ */
-
-  function renderFileTree(nodes: FileNode[], depth = 0): React.ReactElement {
-    return (
-      <ul style={{ ...styles.fileList, paddingLeft: depth === 0 ? 0 : 12 }}>
-        {nodes.map((node) => {
-          const isFolder = node.type === "folder";
-          const isOpen = node.expanded ?? false;
-          return (
-            <li key={node.path} style={styles.fileListItem}>
-              <div
-                className="scrinium-file-row"
-                data-active={activeTab?.path === node.path}
-                style={styles.fileRow}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (isFolder) {
-                    setFileTree((prev) =>
-                      toggleFolder(prev, node.path, !isOpen)
-                    );
-                  } else {
-                    void openFile(node.path);
-                  }
-                }}
-                onContextMenu={(e) => {
-                  e.preventDefault();
-                  setContextMenu({
-                    x: e.clientX,
-                    y: e.clientY,
-                    path: node.path,
-                    type: node.type,
-                  });
-                }}
-              >
-                {isFolder ? (
-                  <span style={{ fontSize: 12, marginRight: 6 }}>
-                    {isOpen ? "▾" : "▸"}
-                  </span>
-                ) : (
-                  <span style={styles.fileIcon}>⚐</span>
-                )}
-                {node.name}
-              </div>
-              {isOpen && node.children && node.children.length > 0 && renderFileTree(node.children, depth + 1)}
-            </li>
-          );
-        })}
-      </ul>
-    );
-  }
-
-  function toggleFolder(
-    nodes: FileNode[],
-    targetPath: string,
-    expanded: boolean
-  ): FileNode[] {
-    return nodes.map((node) => {
-      if (node.path === targetPath && node.type === "folder") {
-        return { ...node, expanded };
-      }
-      if (node.children) {
-        return { ...node, children: toggleFolder(node.children, targetPath, expanded) };
-      }
-      return node;
-    });
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1595,36 +1544,6 @@ const styles: Record<string, React.CSSProperties> = {
     display: "flex",
     flexDirection: "column",
     gap: 1,
-  },
-  fileList: {
-    listStyle: "none",
-    padding: 0,
-    margin: 0,
-    display: "flex",
-    flexDirection: "column",
-    gap: 1,
-  },
-  fileListItem: {
-    margin: 0,
-    padding: 0,
-  },
-  fileRow: {
-    display: "flex",
-    alignItems: "center",
-    padding: "5px 8px",
-    borderRadius: 4,
-    border: "none",
-    background: "transparent",
-    color: "var(--ide-text-soft)",
-    fontSize: 12,
-    cursor: "pointer",
-    gap: 6,
-    transition: "background 0.1s",
-  },
-  fileIcon: {
-    fontSize: 12,
-    marginRight: 0,
-    color: "var(--ide-muted)",
   },
   workbench: {
     display: "flex",

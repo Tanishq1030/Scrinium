@@ -664,6 +664,7 @@ export function buildThemeCssVars(theme: ThemeDefinition): Record<string, string
     "--ide-side": p.side,
     "--ide-side-hover": p.sideHover,
     "--ide-side-active": p.sideActive,
+    "--ide-active": p.sideActive,
     "--ide-border": p.border,
     "--ide-border-strong": p.borderStrong,
     "--ide-text": p.text,
