@@ -39,6 +39,8 @@ export type UnlistenFn = () => void;
 
 export interface WriteWorkspaceOptions {
   approval?: WriteApproval;
+  /** When true the write is rejected if the target already exists (New File). */
+  createOnly?: boolean;
 }
 
 export interface WorkspaceFileNode {
@@ -54,6 +56,9 @@ export interface ScriniumIpc {
   listWorkspaceFiles(): Promise<WorkspaceFileNode[]>;
   readWorkspaceFile(path: string): Promise<string>;
   writeWorkspaceFile(path: string, content: string, opts?: WriteWorkspaceOptions): Promise<WriteVerdict>;
+  createWorkspaceFolder(path: string): Promise<WriteVerdict>;
+  renameWorkspaceEntry(oldPath: string, newPath: string): Promise<WriteVerdict>;
+  deleteWorkspaceEntry(path: string): Promise<WriteVerdict>;
   ptySpawn(req: PtySpawnRequest): Promise<void>;
   ptyWrite(sessionId: string, data: string): Promise<void>;
   ptyResize(sessionId: string, cols: number, rows: number): Promise<void>;
@@ -72,7 +77,15 @@ interface TauriWriteResponse {
   warning?: string | null;
 }
 
-const memoryFiles = new Map<string, string>([
+const mockFiles = new Map<string, string>([
+  [
+    "src/App.tsx",
+    "// Browser mock buffer — wire Tauri invoke() here later.\nexport default function App() {\n  return null;\n}\n",
+  ],
+  [
+    "src/lib/ipc.ts",
+    "// Browser mock buffer — wire Tauri invoke() here later.\nexport const transport = \"mock\";\n",
+  ],
   [
     "anchor.policy.toml",
     [
@@ -82,10 +95,19 @@ const memoryFiles = new Map<string, string>([
       "",
     ].join("\n"),
   ],
+  ["README.md", "# README.md\n\nBrowser mock workspace.\n"],
 ]);
+const mockFolders = new Set<string>(["src", "src/lib"]);
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+
+function isSafeMockPath(normalized: string): boolean {
+  if (!normalized || normalized.startsWith("/") || /^[A-Za-z]:/.test(normalized)) {
+    return false;
+  }
+  return normalized.split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 function isProtectedEnvPath(normalized: string): boolean {
@@ -94,6 +116,112 @@ function isProtectedEnvPath(normalized: string): boolean {
   if (baseName === ".env" || baseName === "secrets.local.env") return true;
   if (baseName.endsWith(".env")) return true;
   return /^\.env(\..+)?$/i.test(baseName);
+}
+
+function mockBlock(layer: string, ruleId: string, reason: string): WriteVerdict {
+  return {
+    allowed: false,
+    reason,
+    layer,
+    decision: "block",
+    ruleIds: [ruleId],
+  };
+}
+
+function mockAllow(layer: string): WriteVerdict {
+  return { allowed: true, layer, decision: "allow", ruleIds: [] };
+}
+
+function addMockParentFolders(path: string): void {
+  const parts = path.split("/");
+  parts.pop();
+  for (let i = 1; i <= parts.length; i++) {
+    mockFolders.add(parts.slice(0, i).join("/"));
+  }
+}
+
+function hasMockFileAncestor(path: string): boolean {
+  const parts = path.split("/");
+  for (let i = 1; i < parts.length; i++) {
+    if (mockFiles.has(parts.slice(0, i).join("/"))) return true;
+  }
+  return false;
+}
+
+function mockPathExists(path: string): boolean {
+  if (mockFiles.has(path) || mockFolders.has(path)) return true;
+  return [...mockFiles.keys()].some((file) => file.startsWith(`${path}/`));
+}
+
+function mockLineCount(text: string): number {
+  const normalized = text.replace(/\r\n/g, "\n");
+  if (normalized === "") return 0;
+  const lines = normalized.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  return lines.length;
+}
+
+function mockDeleteRatioAllowed(existing: string, nextContent = ""): boolean {
+  const oldLines = mockLineCount(existing);
+  if (oldLines === 0) return true;
+  const newLines = mockLineCount(nextContent);
+  const deleted = Math.max(0, oldLines - newLines);
+  return deleted / oldLines <= 0.5;
+}
+
+function buildMockTree(): WorkspaceFileNode[] {
+  const nodes = new Map<string, WorkspaceFileNode>();
+  const roots: WorkspaceFileNode[] = [];
+
+  function attach(parentPath: string, node: WorkspaceFileNode): void {
+    if (!parentPath) {
+      roots.push(node);
+      return;
+    }
+    let parent = nodes.get(parentPath);
+    if (!parent) parent = ensureFolder(parentPath);
+    parent.children!.push(node);
+  }
+
+  function ensureFolder(path: string): WorkspaceFileNode {
+    const existing = nodes.get(path);
+    if (existing) return existing;
+    const folder: WorkspaceFileNode = {
+      name: path.split("/").pop() ?? path,
+      path,
+      type: "folder",
+      children: [],
+      expanded: true,
+    };
+    nodes.set(path, folder);
+    const slash = path.lastIndexOf("/");
+    attach(slash === -1 ? "" : path.slice(0, slash), folder);
+    return folder;
+  }
+
+  mockFolders.forEach((folder) => ensureFolder(folder));
+  mockFiles.forEach((_content, filePath) => {
+    const slash = filePath.lastIndexOf("/");
+    const parent = slash === -1 ? "" : filePath.slice(0, slash);
+    const node: WorkspaceFileNode = {
+      name: filePath.split("/").pop() ?? filePath,
+      path: filePath,
+      type: "file",
+    };
+    attach(parent, node);
+  });
+
+  function sortNodes(list: WorkspaceFileNode[]): void {
+    list.sort((a, b) => {
+      if (a.type !== b.type) return a.type === "folder" ? -1 : 1;
+      return a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    });
+    list.forEach((node) => {
+      if (node.children) sortNodes(node.children);
+    });
+  }
+  sortNodes(roots);
+  return roots;
 }
 
 function hasTauriRuntime(): boolean {
@@ -147,58 +275,210 @@ const mockIpc: ScriniumIpc = {
   transport: "mock",
 
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
-    return [
-      {
-        name: "src",
-        path: "src",
-        type: "folder",
-        expanded: true,
-        children: [
-          { name: "App.tsx", path: "src/App.tsx", type: "file" },
-          { name: "lib", path: "src/lib", type: "folder", expanded: true, children: [
-            { name: "ipc.ts", path: "src/lib/ipc.ts", type: "file" },
-          ]},
-        ],
-      },
-      { name: "anchor.policy.toml", path: "anchor.policy.toml", type: "file" },
-      { name: "README.md", path: "README.md", type: "file" },
-    ];
+    return buildMockTree();
   },
 
   async readWorkspaceFile(path: string): Promise<string> {
     const key = normalizePath(path);
-    if (memoryFiles.has(key)) {
-      return memoryFiles.get(key)!;
+    if (mockFiles.has(key)) {
+      return mockFiles.get(key)!;
     }
     return `# ${key}\n# Browser mock buffer — wire Tauri invoke() here later.\n`;
   },
 
-  async writeWorkspaceFile(path: string, content: string, _opts?: WriteWorkspaceOptions): Promise<WriteVerdict> {
+  async writeWorkspaceFile(
+    path: string,
+    content: string,
+    opts?: WriteWorkspaceOptions
+  ): Promise<WriteVerdict> {
     const key = normalizePath(path);
-    if (!key) {
-      return { allowed: false, reason: "Empty workspace path" };
+    if (!isSafeMockPath(key)) {
+      return mockBlock("layer-1", "L1-PATH", `Layer-1 write guard blocked path outside workspace: ${key}`);
+    }
+    if (opts?.createOnly && (mockFiles.has(key) || mockFolders.has(key))) {
+      throw new Error(`Path already exists: ${key}`);
+    }
+    if (hasMockFileAncestor(key)) {
+      throw new Error(`Cannot create file under a file path: ${key}`);
     }
     if (isProtectedEnvPath(key)) {
-      return {
-        allowed: false,
-        reason: `Layer-1 write guard blocked protected path: ${key}`,
-        layer: "layer-1",
-        decision: "block",
-        ruleIds: ["L1-POLICY"],
-      };
+      return mockBlock(
+        "layer-1",
+        "L1-POLICY",
+        `Layer-1 write guard blocked protected path: ${key}`
+      );
+    }
+    if (mockFiles.has(key)) {
+      const existing = mockFiles.get(key)!;
+      if (!mockDeleteRatioAllowed(existing, content)) {
+        return mockBlock(
+          "layer-1",
+          "L1-POLICY",
+          `Layer-1 write guard blocked ${key}: delete ratio exceeds maximum`
+        );
+      }
     }
     if (content.includes("ANCHOR_BYPASS")) {
-      return {
-        allowed: false,
-        reason: "Explicit ANCHOR_BYPASS marker disallowed",
-        layer: "layer-2",
-        decision: "block",
-        ruleIds: ["AUDIT-001"],
-      };
+      return mockBlock("layer-2", "AUDIT-001", "Explicit ANCHOR_BYPASS marker disallowed");
     }
-    memoryFiles.set(key, content);
+    addMockParentFolders(key);
+    mockFiles.set(key, content);
     // For mock, approval is accepted but has no effect - the real enforcement happens in Rust
-    return { allowed: true, layer: "layer-2", decision: "allow", ruleIds: [] };
+    return mockAllow("layer-2");
+  },
+
+  async createWorkspaceFolder(path: string): Promise<WriteVerdict> {
+    const key = normalizePath(path);
+    if (!isSafeMockPath(key)) {
+      return mockBlock("layer-1", "L1-PATH", `Layer-1 write guard blocked path outside workspace: ${key}`);
+    }
+    if (isProtectedEnvPath(key)) {
+      return mockBlock(
+        "layer-1",
+        "L1-POLICY",
+        `Layer-1 write guard blocked protected path: ${key}`
+      );
+    }
+    if (mockPathExists(key)) {
+      throw new Error(`Path already exists: ${key}`);
+    }
+    if (hasMockFileAncestor(key)) {
+      throw new Error(`Cannot create folder under a file path: ${key}`);
+    }
+    addMockParentFolders(key);
+    mockFolders.add(key);
+    return mockAllow("layer-1");
+  },
+
+  async renameWorkspaceEntry(oldPath: string, newPath: string): Promise<WriteVerdict> {
+    const oldKey = normalizePath(oldPath);
+    const newKey = normalizePath(newPath);
+    if (!isSafeMockPath(oldKey) || !isSafeMockPath(newKey)) {
+      const blocked = !isSafeMockPath(oldKey) ? oldKey : newKey;
+      return mockBlock(
+        "layer-1",
+        "L1-PATH",
+        `Layer-1 write guard blocked path outside workspace: ${blocked}`
+      );
+    }
+    if (oldKey === newKey) {
+      throw new Error("New path is the same as the current path");
+    }
+    if (isProtectedEnvPath(oldKey) || isProtectedEnvPath(newKey)) {
+      const blocked = isProtectedEnvPath(oldKey) ? oldKey : newKey;
+      return mockBlock(
+        "layer-1",
+        "L1-POLICY",
+        `Layer-1 write guard blocked protected path: ${blocked}`
+      );
+    }
+    const oldIsFile = mockFiles.has(oldKey);
+    const oldIsFolder = mockPathExists(oldKey) && !oldIsFile;
+    if (!oldIsFile && !oldIsFolder) {
+      throw new Error(`Path not found: ${oldKey}`);
+    }
+    if (newKey.startsWith(`${oldKey}/`)) {
+      throw new Error("Cannot move a folder into itself");
+    }
+    if (mockPathExists(newKey)) {
+      throw new Error(`Path already exists: ${newKey}`);
+    }
+    if (hasMockFileAncestor(newKey)) {
+      throw new Error(`Cannot create entry under a file path: ${newKey}`);
+    }
+
+    if (oldIsFile) {
+      const content = mockFiles.get(oldKey)!;
+      mockFiles.delete(oldKey);
+      addMockParentFolders(newKey);
+      mockFiles.set(newKey, content);
+      return mockAllow("layer-1");
+    }
+
+    const filesToMove = [...mockFiles.keys()].filter((file) => file.startsWith(`${oldKey}/`));
+    const foldersToMove = [...mockFolders].filter(
+      (folder) => folder === oldKey || folder.startsWith(`${oldKey}/`)
+    );
+    for (const entry of [...filesToMove, ...foldersToMove]) {
+      if (isProtectedEnvPath(entry)) {
+        return mockBlock(
+          "layer-1",
+          "L1-POLICY",
+          `Layer-1 write guard blocked protected path: ${entry}`
+        );
+      }
+    }
+    foldersToMove.forEach((folder) => mockFolders.delete(folder));
+    for (const file of filesToMove) {
+      const content = mockFiles.get(file)!;
+      mockFiles.delete(file);
+      const nextFile = newKey + file.slice(oldKey.length);
+      addMockParentFolders(nextFile);
+      mockFiles.set(nextFile, content);
+    }
+    foldersToMove.forEach((folder) => {
+      const nextFolder = newKey + folder.slice(oldKey.length);
+      addMockParentFolders(nextFolder);
+      mockFolders.add(nextFolder);
+    });
+    return mockAllow("layer-1");
+  },
+
+  async deleteWorkspaceEntry(path: string): Promise<WriteVerdict> {
+    const key = normalizePath(path);
+    if (!isSafeMockPath(key)) {
+      return mockBlock("layer-1", "L1-PATH", `Layer-1 write guard blocked path outside workspace: ${key}`);
+    }
+    if (isProtectedEnvPath(key)) {
+      return mockBlock(
+        "layer-1",
+        "L1-POLICY",
+        `Layer-1 write guard blocked protected path: ${key}`
+      );
+    }
+    const isFile = mockFiles.has(key);
+    const isFolder = mockPathExists(key) && !isFile;
+    if (!isFile && !isFolder) {
+      throw new Error(`Path not found: ${key}`);
+    }
+
+    if (isFile) {
+      if (!mockDeleteRatioAllowed(mockFiles.get(key)!)) {
+        return mockBlock(
+          "layer-1",
+          "L1-POLICY",
+          `Layer-1 write guard blocked ${key}: delete ratio exceeds maximum`
+        );
+      }
+      mockFiles.delete(key);
+      return mockAllow("layer-1");
+    }
+
+    const filesToDelete = [...mockFiles.keys()].filter((file) => file.startsWith(`${key}/`));
+    const foldersToDelete = [...mockFolders].filter(
+      (folder) => folder === key || folder.startsWith(`${key}/`)
+    );
+    for (const entry of [...filesToDelete, ...foldersToDelete]) {
+      if (isProtectedEnvPath(entry)) {
+        return mockBlock(
+          "layer-1",
+          "L1-POLICY",
+          `Layer-1 write guard blocked protected path: ${entry}`
+        );
+      }
+    }
+    for (const file of filesToDelete) {
+      if (!mockDeleteRatioAllowed(mockFiles.get(file)!)) {
+        return mockBlock(
+          "layer-1",
+          "L1-POLICY",
+          `Layer-1 write guard blocked ${file}: delete ratio exceeds maximum`
+        );
+      }
+    }
+    filesToDelete.forEach((file) => mockFiles.delete(file));
+    foldersToDelete.forEach((folder) => mockFolders.delete(folder));
+    return mockAllow("layer-1");
   },
 
   async ptySpawn(): Promise<void> {
@@ -248,7 +528,12 @@ const tauriIpc: ScriniumIpc = {
     try {
       const res = await tauriInvoke<TauriWriteResponse | boolean>(
         "write_workspace_file",
-        { relPath: normalized, content, approval: opts?.approval }
+        {
+          relPath: normalized,
+          content,
+          approval: opts?.approval,
+          createOnly: opts?.createOnly,
+        }
       );
       return normalizeWriteVerdict(normalized, res);
     } catch (err) {
@@ -258,6 +543,34 @@ const tauriIpc: ScriniumIpc = {
       }
       throw err;
     }
+  },
+
+  async createWorkspaceFolder(path: string): Promise<WriteVerdict> {
+    const normalized = normalizePath(path);
+    const res = await tauriInvoke<TauriWriteResponse>(
+      "create_workspace_folder",
+      { relPath: normalized }
+    );
+    return normalizeWriteVerdict(normalized, res);
+  },
+
+  async renameWorkspaceEntry(oldPath: string, newPath: string): Promise<WriteVerdict> {
+    const oldNormalized = normalizePath(oldPath);
+    const newNormalized = normalizePath(newPath);
+    const res = await tauriInvoke<TauriWriteResponse>(
+      "rename_workspace_entry",
+      { oldPath: oldNormalized, newPath: newNormalized }
+    );
+    return normalizeWriteVerdict(newNormalized, res);
+  },
+
+  async deleteWorkspaceEntry(path: string): Promise<WriteVerdict> {
+    const normalized = normalizePath(path);
+    const res = await tauriInvoke<TauriWriteResponse>(
+      "delete_workspace_entry",
+      { relPath: normalized }
+    );
+    return normalizeWriteVerdict(normalized, res);
   },
 
   async ptySpawn(req: PtySpawnRequest): Promise<void> {

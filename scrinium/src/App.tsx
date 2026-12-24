@@ -53,12 +53,18 @@ interface PendingApproval {
 interface Diagnostic {
   id: string;
   path: string;
-  layer: "layer-1" | "layer-2";
+  layer: "layer-1" | "layer-2" | "io";
   decision: "block" | "require_approval" | "allow";
   ruleIds: string[];
   message: string;
   timestamp: number;
 }
+
+type PathPromptState =
+  | { kind: "newFile" }
+  | { kind: "newFolder" }
+  | { kind: "rename"; path: string; nodeType: "file" | "folder" }
+  | { kind: "saveAs"; tabId: string };
 
 /* ------------------------------------------------------------------ */
 /* Fallback workspace tree                                             */
@@ -153,10 +159,71 @@ function inferLanguage(filePath: string): string {
   return LANGUAGE_MAP[ext] ?? "plaintext";
 }
 
+function normalizeRelPath(path: string): string {
+  return path.replace(/\\/g, "/").trim().replace(/^\.\//, "");
+}
+
+function isPathAffected(
+  path: string,
+  targetPath: string,
+  nodeType: "file" | "folder"
+): boolean {
+  return (
+    path === targetPath ||
+    (nodeType === "folder" && path.startsWith(`${targetPath}/`))
+  );
+}
+
+function rebasePath(
+  path: string,
+  oldPath: string,
+  newPath: string,
+  nodeType: "file" | "folder"
+): string {
+  if (path === oldPath) return newPath;
+  if (nodeType === "folder" && path.startsWith(`${oldPath}/`)) {
+    return newPath + path.slice(oldPath.length);
+  }
+  return path;
+}
+
 function flattenFiles(nodes: WorkspaceNode[]): WorkspaceNode[] {
   return nodes.flatMap((node) =>
     node.type === "file" ? [node] : flattenFiles(node.children ?? [])
   );
+}
+
+function pathPromptMeta(prompt: PathPromptState) {
+  switch (prompt.kind) {
+    case "newFile":
+      return {
+        title: "New File",
+        help: "Enter a workspace-relative path. Layer-1 and Layer-2 checks run before the file is created.",
+        placeholder: "src/new-file.ts",
+        confirm: "Create File",
+      };
+    case "newFolder":
+      return {
+        title: "New Folder",
+        help: "Enter a workspace-relative folder path.",
+        placeholder: "src/components",
+        confirm: "Create Folder",
+      };
+    case "rename":
+      return {
+        title: `Rename ${prompt.nodeType}`,
+        help: `Rename "${prompt.path}" to a new workspace-relative path.`,
+        placeholder: "new/path",
+        confirm: "Rename",
+      };
+    case "saveAs":
+      return {
+        title: "Save As",
+        help: "Enter the workspace-relative path to write this buffer to. Existing files are overwritten through the governance pipeline.",
+        placeholder: "src/example.ts",
+        confirm: "Save As",
+      };
+  }
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -202,6 +269,17 @@ export default function App() {
     path: string;
     type: "file" | "folder";
   } | null>(null);
+  const [pathPrompt, setPathPrompt] = useState<PathPromptState | null>(null);
+  const [pathPromptValue, setPathPromptValue] = useState("");
+  const [pathPromptError, setPathPromptError] = useState<string | null>(null);
+  const [pathPromptBusy, setPathPromptBusy] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    path: string;
+    type: "file" | "folder";
+  } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [isRefreshingTree, setIsRefreshingTree] = useState(false);
 
   // Editor state
   const editorRef = useRef<any>(null);
@@ -273,7 +351,7 @@ export default function App() {
       const diag: Diagnostic = {
         id,
         path,
-        layer: (verdict.layer as "layer-1" | "layer-2") ?? "layer-1",
+        layer: (verdict.layer as Diagnostic["layer"]) ?? "layer-1",
         decision: (verdict.decision as
           | "block"
           | "require_approval"
@@ -289,6 +367,19 @@ export default function App() {
 
   const removeDiagnostic = useCallback((path: string) => {
     setDiagnostics((prev) => prev.filter((d) => d.path !== path));
+  }, []);
+
+  const refreshFileTree = useCallback(async (manual = false): Promise<boolean> => {
+    if (manual) setIsRefreshingTree(true);
+    try {
+      const nodes = await scriniumIpc.listWorkspaceFiles();
+      setFileTree(nodes);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (manual) setIsRefreshingTree(false);
+    }
   }, []);
 
   const openFile = useCallback(
@@ -373,57 +464,76 @@ export default function App() {
     [activeTabId, activeTab?.path, pendingApproval]
   );
 
-  const saveFile = useCallback(
-    async (approveOverride = false) => {
-      if (!activeTab) return;
-
+  const saveTab = useCallback(
+    async (
+      tab: OpenTab,
+      targetPath: string,
+      opts?: { approveOverride?: boolean; createOnly?: boolean }
+    ): Promise<WriteVerdict | null> => {
+      const path = normalizeRelPath(targetPath);
+      const approveOverride = opts?.approveOverride ?? false;
       const approval: WriteApproval | undefined =
-        approveOverride && pendingApproval && pendingApproval.path === activeTab.path
+        approveOverride &&
+        pendingApproval &&
+        normalizeRelPath(pendingApproval.path) === path
           ? {
-              relPath: pendingApproval.path,
+              relPath: path,
               acknowledgeRuleIds: pendingApproval.ruleIds,
               contentSha256: pendingApproval.sha256,
             }
           : undefined;
 
-      const options: WriteWorkspaceOptions | undefined = approval
-        ? { approval }
-        : undefined;
+      const options: WriteWorkspaceOptions | undefined =
+        approval || opts?.createOnly
+          ? {
+              ...(approval ? { approval } : {}),
+              ...(opts?.createOnly ? { createOnly: true } : {}),
+            }
+          : undefined;
 
       try {
         const verdict = await scriniumIpc.writeWorkspaceFile(
-          activeTab.path,
-          activeTab.content,
+          path,
+          tab.content,
           options
         );
         setLastVerdict(verdict);
 
         if (verdict.allowed) {
           setPendingApproval(null);
-          removeDiagnostic(activeTab.path);
+          removeDiagnostic(path);
           setTabs((prev) =>
             prev.map((t) =>
-              t.id === activeTab.id
-                ? { ...t, savedContent: activeTab.content, dirty: false }
+              t.id === tab.id
+                ? {
+                    ...t,
+                    id: path,
+                    path,
+                    language: inferLanguage(path),
+                    savedContent: tab.content,
+                    dirty: t.content !== tab.content,
+                  }
                 : t
             )
           );
+          setActiveTabId((current) => (current === tab.id ? path : current));
+          void refreshFileTree(false);
           pushAuditLog(
-            activeTab.path,
+            path,
             "allow",
             verdict.ruleIds ?? [],
             verdict.layer ?? "layer-1",
             verdict.warning ? "warn" : "ok"
           );
-          return;
+          return verdict;
         }
 
-        addDiagnostic(activeTab.path, verdict);
+        addDiagnostic(path, verdict);
 
         if (verdict.decision === "require_approval") {
-          const sha256 = await sha256Hex(activeTab.content);
+          const sha256 = await sha256Hex(tab.content);
           setPendingApproval({
-            path: activeTab.path,
+            path,
             sha256,
             ruleIds: verdict.ruleIds ?? [],
             reason: verdict.reason ?? "Requires approval by anchor-audit",
@@ -431,58 +541,356 @@ export default function App() {
           });
           setActivityTab("governance");
           pushAuditLog(
-            activeTab.path,
+            path,
             "require_approval",
             verdict.ruleIds ?? [],
             verdict.layer ?? "layer-2",
             "warn"
           );
-          return;
+          return verdict;
         }
 
         setPendingApproval(null);
         pushAuditLog(
-          activeTab.path,
+          path,
           "block",
           verdict.ruleIds ?? [],
           verdict.layer ?? "layer-1",
           "error"
         );
-      } catch {
-        setAuditLog((prev) => [
-          {
-            time: new Date().toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
-            path: activeTab.path,
-            decision: "block",
-            ruleIds: [],
-            layer: "layer-1",
-            tone: "error",
-          },
-          ...prev.slice(0, 49),
-        ]);
+        return verdict;
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const ioVerdict: WriteVerdict = {
+          allowed: false,
+          reason: message,
+          layer: "io",
+          decision: "block",
+          ruleIds: [],
+        };
+        setLastVerdict(ioVerdict);
+        addDiagnostic(path, ioVerdict);
+        setPendingApproval(null);
+        pushAuditLog(path, "block", [], "io", "error");
+        return null;
       }
     },
-    [activeTab, pendingApproval, removeDiagnostic, addDiagnostic, pushAuditLog]
+    [
+      pendingApproval,
+      removeDiagnostic,
+      addDiagnostic,
+      pushAuditLog,
+      refreshFileTree,
+    ]
   );
 
-  const newFile = useCallback(() => {
-    const id = `untitled-${Date.now()}`;
-    const newTab: OpenTab = {
-      id,
-      path: id,
-      content: "",
-      savedContent: "",
-      language: "plaintext",
-      dirty: true,
-      pinned: false,
-    };
-    setTabs((prev) => [...prev, newTab]);
-    setActiveTabId(id);
+  const saveFile = useCallback(
+    async (approveOverride = false) => {
+      if (!activeTab) return;
+      await saveTab(activeTab, activeTab.path, { approveOverride });
+    },
+    [activeTab, saveTab]
+  );
+
+  const beginNewFile = useCallback((baseDir = "") => {
+    const prefix = baseDir ? `${baseDir.replace(/\/+$/, "")}/` : "";
+    setPathPrompt({ kind: "newFile" });
+    setPathPromptValue(prefix);
+    setPathPromptError(null);
   }, []);
+
+  const beginNewFolder = useCallback((baseDir = "") => {
+    const prefix = baseDir ? `${baseDir.replace(/\/+$/, "")}/` : "";
+    setPathPrompt({ kind: "newFolder" });
+    setPathPromptValue(prefix);
+    setPathPromptError(null);
+  }, []);
+
+  const beginRename = useCallback(
+    (path: string, nodeType: "file" | "folder") => {
+      setPathPrompt({ kind: "rename", path, nodeType });
+      setPathPromptValue(path);
+      setPathPromptError(null);
+    },
+    []
+  );
+
+  const beginSaveAs = useCallback(() => {
+    if (!activeTab) return;
+    setPathPrompt({ kind: "saveAs", tabId: activeTab.id });
+    setPathPromptValue(activeTab.path);
+    setPathPromptError(null);
+  }, [activeTab]);
+
+  async function handlePathPromptSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!pathPrompt || pathPromptBusy) return;
+
+    const target = normalizeRelPath(pathPromptValue);
+    if (!target) {
+      setPathPromptError("Enter a workspace-relative path.");
+      return;
+    }
+
+    setPathPromptError(null);
+    setPathPromptBusy(true);
+
+    try {
+      if (pathPrompt.kind === "newFile") {
+        const existingTab = tabs.find((t) => t.path === target);
+        if (existingTab) {
+          setPathPrompt(null);
+          setActiveTabId(existingTab.id);
+          return;
+        }
+        if (flattenFiles(fileTree).some((file) => file.path === target)) {
+          setPathPrompt(null);
+          void openFile(target);
+          return;
+        }
+
+        const verdict = await scriniumIpc.writeWorkspaceFile(target, "", {
+          createOnly: true,
+        });
+        setLastVerdict(verdict);
+
+        if (verdict.allowed) {
+          removeDiagnostic(target);
+          pushAuditLog(
+            target,
+            "allow",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            verdict.warning ? "warn" : "ok"
+          );
+          await refreshFileTree(false);
+          setPathPrompt(null);
+          void openFile(target);
+          return;
+        }
+
+        addDiagnostic(target, verdict);
+        if (verdict.decision === "require_approval") {
+          const sha256 = await sha256Hex("");
+          const newTab: OpenTab = {
+            id: target,
+            path: target,
+            content: "",
+            savedContent: "",
+            language: inferLanguage(target),
+            dirty: true,
+            pinned: false,
+          };
+          setTabs((prev) =>
+            prev.some((t) => t.path === target) ? prev : [...prev, newTab]
+          );
+          setActiveTabId(target);
+          setPendingApproval({
+            path: target,
+            sha256,
+            ruleIds: verdict.ruleIds ?? [],
+            reason: verdict.reason ?? "Requires approval by anchor-audit",
+            timestamp: Date.now(),
+          });
+          setActivityTab("governance");
+          pushAuditLog(
+            target,
+            "require_approval",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-2",
+            "warn"
+          );
+        } else {
+          setPendingApproval(null);
+          pushAuditLog(
+            target,
+            "block",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            "error"
+          );
+        }
+        setPathPrompt(null);
+        return;
+      }
+
+      if (pathPrompt.kind === "newFolder") {
+        const verdict = await scriniumIpc.createWorkspaceFolder(target);
+        setLastVerdict(verdict);
+        if (verdict.allowed) {
+          await refreshFileTree(false);
+          pushAuditLog(
+            target,
+            "allow",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            "ok"
+          );
+        } else {
+          addDiagnostic(target, verdict);
+          pushAuditLog(
+            target,
+            "block",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            "error"
+          );
+        }
+        setPathPrompt(null);
+        return;
+      }
+
+      if (pathPrompt.kind === "rename") {
+        const { path: oldPath, nodeType } = pathPrompt;
+        if (target === oldPath) {
+          setPathPrompt(null);
+          return;
+        }
+
+        const verdict = await scriniumIpc.renameWorkspaceEntry(oldPath, target);
+        setLastVerdict(verdict);
+
+        if (verdict.allowed) {
+          const affectedActivePath = activeTab
+            ? rebasePath(activeTab.path, oldPath, target, nodeType)
+            : null;
+          const activeWasAffected = activeTab
+            ? isPathAffected(activeTab.path, oldPath, nodeType)
+            : false;
+
+          setTabs((prev) =>
+            prev.map((t) => {
+              if (!isPathAffected(t.path, oldPath, nodeType)) return t;
+              const nextPath = rebasePath(t.path, oldPath, target, nodeType);
+              return {
+                ...t,
+                id: nextPath,
+                path: nextPath,
+                language: inferLanguage(nextPath),
+              };
+            })
+          );
+          if (activeWasAffected && affectedActivePath) {
+            setActiveTabId(affectedActivePath);
+          }
+          setPendingApproval((prev) =>
+            prev && isPathAffected(prev.path, oldPath, nodeType) ? null : prev
+          );
+          removeDiagnostic(oldPath);
+          await refreshFileTree(false);
+          pushAuditLog(
+            `${oldPath} → ${target}`,
+            "allow",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            "ok"
+          );
+        } else {
+          addDiagnostic(oldPath, verdict);
+          pushAuditLog(
+            oldPath,
+            "block",
+            verdict.ruleIds ?? [],
+            verdict.layer ?? "layer-1",
+            "error"
+          );
+        }
+        setPathPrompt(null);
+        return;
+      }
+
+      if (pathPrompt.kind === "saveAs") {
+        const tab = tabs.find((t) => t.id === pathPrompt.tabId);
+        if (!tab) {
+          setPathPrompt(null);
+          return;
+        }
+        if (target === tab.path) {
+          setPathPrompt(null);
+          await saveTab(tab, tab.path);
+          return;
+        }
+        if (tabs.some((t) => t.id !== tab.id && t.path === target)) {
+          setPathPromptError("Another tab is already open for that path.");
+          return;
+        }
+
+        const rebound: OpenTab = {
+          ...tab,
+          id: target,
+          path: target,
+          language: inferLanguage(target),
+          dirty: true,
+        };
+        setPendingApproval(null);
+        setTabs((prev) =>
+          prev.map((t) => (t.id === tab.id ? rebound : t))
+        );
+        setActiveTabId(target);
+        setPathPrompt(null);
+        await saveTab(rebound, target);
+        return;
+      }
+    } catch (err) {
+      setPathPromptError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPathPromptBusy(false);
+    }
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget || deleteBusy) return;
+
+    const { path: targetPath, type } = deleteTarget;
+    setDeleteError(null);
+    setDeleteBusy(true);
+
+    try {
+      const verdict = await scriniumIpc.deleteWorkspaceEntry(targetPath);
+      setLastVerdict(verdict);
+
+      if (verdict.allowed) {
+        const wasActiveRemoved = activeTab
+          ? isPathAffected(activeTab.path, targetPath, type)
+          : false;
+        const remainingTabs = tabs.filter(
+          (t) => !isPathAffected(t.path, targetPath, type)
+        );
+        setTabs(remainingTabs);
+        if (wasActiveRemoved) {
+          setActiveTabId(remainingTabs[remainingTabs.length - 1]?.id ?? null);
+        }
+        setPendingApproval((prev) =>
+          prev && isPathAffected(prev.path, targetPath, type) ? null : prev
+        );
+        setDiagnostics((prev) =>
+          prev.filter((d) => !isPathAffected(d.path, targetPath, type))
+        );
+        await refreshFileTree(false);
+        pushAuditLog(
+          targetPath,
+          "allow",
+          verdict.ruleIds ?? [],
+          verdict.layer ?? "layer-1",
+          "ok"
+        );
+      } else {
+        addDiagnostic(targetPath, verdict);
+        pushAuditLog(
+          targetPath,
+          "block",
+          verdict.ruleIds ?? [],
+          verdict.layer ?? "layer-1",
+          "error"
+        );
+      }
+      setDeleteTarget(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleteBusy(false);
+    }
+  }
 
   /* ------------------------------------------------------------------ */
   /* Lifecycle                                                          */
@@ -498,16 +906,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    void openFile("anchor.policy.toml");
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
     let cancelled = false;
     scriniumIpc
       .listWorkspaceFiles()
       .then((nodes) => {
-        if (!cancelled && nodes.length > 0) setFileTree(nodes);
+        if (cancelled) return;
+        setFileTree(nodes);
+        // Boot tab: open the policy file only when this workspace has one.
+        if (flattenFiles(nodes).some((file) => file.path === "anchor.policy.toml")) {
+          void openFile("anchor.policy.toml");
+        }
       })
       .catch(() => {
         // Keep the built-in fallback tree if listing is unavailable.
@@ -515,10 +923,31 @@ export default function App() {
     return () => {
       cancelled = true;
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // Modal dialogs trap shortcuts; Escape dismisses them.
+      if (pathPrompt || deleteTarget) {
+        if (e.key === "Escape") {
+          if (pathPrompt && !pathPromptBusy) {
+            setPathPrompt(null);
+            setPathPromptError(null);
+          }
+          if (deleteTarget && !deleteBusy) {
+            setDeleteTarget(null);
+            setDeleteError(null);
+          }
+        }
+        return;
+      }
+      // New file
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        beginNewFile();
+        return;
+      }
       // Command palette
       if (
         (e.ctrlKey || e.metaKey) &&
@@ -535,6 +964,16 @@ export default function App() {
         e.preventDefault();
         setQuickOpenOpen(!quickOpenOpen);
         setQuickOpenQuery("");
+        return;
+      }
+      // Save As
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "s"
+      ) {
+        e.preventDefault();
+        beginSaveAs();
         return;
       }
       // Save
@@ -555,7 +994,6 @@ export default function App() {
         setSidebarCollapsed((collapsed) => !collapsed);
         return;
       }
-      // Toggle sidebar
       if (e.key === "Escape") {
         setCommandPaletteOpen(false);
         setQuickOpenOpen(false);
@@ -570,6 +1008,12 @@ export default function App() {
     quickOpenOpen,
     findReplaceOpen,
     saveFile,
+    beginNewFile,
+    beginSaveAs,
+    pathPrompt,
+    pathPromptBusy,
+    deleteTarget,
+    deleteBusy,
   ]);
 
   useEffect(() => {
@@ -612,6 +1056,8 @@ export default function App() {
             fg: "var(--ide-ok)",
             border: "var(--ide-ok-border)",
           };
+
+  const promptMeta = pathPrompt ? pathPromptMeta(pathPrompt) : null;
 
   return (
     <div style={styles.shell}>
@@ -688,11 +1134,19 @@ export default function App() {
             <div style={styles.explorerHeader}>
               <button
                 type="button"
-                onClick={newFile}
-                title="New File"
+                onClick={() => beginNewFile()}
+                title="New File (Ctrl+N)"
                 style={styles.iconButton}
               >
                 +
+              </button>
+              <button
+                type="button"
+                onClick={() => beginNewFolder()}
+                title="New Folder"
+                style={styles.iconButton}
+              >
+                ⊞
               </button>
               <input
                 type="text"
@@ -701,6 +1155,19 @@ export default function App() {
                 placeholder="Search files"
                 style={styles.explorerSearch}
               />
+              <button
+                type="button"
+                onClick={() => void refreshFileTree(true)}
+                disabled={isRefreshingTree}
+                title="Refresh Explorer"
+                style={{
+                  ...styles.iconButton,
+                  opacity: isRefreshingTree ? 0.55 : 1,
+                  cursor: isRefreshingTree ? "default" : "pointer",
+                }}
+              >
+                ↻
+              </button>
             </div>
             {explorerFilter.trim() ? (
               <div style={styles.fileTree}>
@@ -1019,9 +1486,9 @@ export default function App() {
             </span>
             <button
               type="button"
-              onClick={newFile}
+              onClick={() => beginNewFile()}
               style={styles.newTabBtn}
-              title="New File"
+              title="New File (Ctrl+N)"
             >
               +
             </button>
@@ -1296,8 +1763,11 @@ export default function App() {
             <div style={styles.commandPaletteResults}>
               {[
                 { label: "Save File", action: () => void saveFile(false), hint: "Ctrl+S" },
+                { label: "Save As...", action: beginSaveAs, hint: "Ctrl+Shift+S" },
                 { label: "Open File", action: () => setQuickOpenOpen(true), hint: "Ctrl+P" },
-                { label: "New File", action: newFile, hint: "Ctrl+N" },
+                { label: "New File", action: () => beginNewFile(), hint: "Ctrl+N" },
+                { label: "New Folder", action: () => beginNewFolder(), hint: "" },
+                { label: "Refresh Explorer", action: () => void refreshFileTree(true), hint: "" },
                 { label: "Toggle Governance", action: () => setActivityTab("governance"), hint: "" },
                 { label: "Toggle Settings", action: () => setActivityTab("settings"), hint: "" },
                 { label: "Close Tab", action: () => activeTabId && closeTab(activeTabId), hint: "Ctrl+W" },
@@ -1384,19 +1854,20 @@ export default function App() {
           }}
           onClick={(e) => e.stopPropagation()}
         >
-          <button
-            type="button"
-            onClick={() => {
-              setContextMenu(null);
-              if (contextMenu.type === "file") void openFile(contextMenu.path);
-            }}
-            className="scrinium-context-item"
-            style={styles.contextMenuItem}
-          >
-            Open
-          </button>
           {contextMenu.type === "file" && (
             <>
+              <button
+                type="button"
+                onClick={() => {
+                  const path = contextMenu.path;
+                  setContextMenu(null);
+                  void openFile(path);
+                }}
+                className="scrinium-context-item"
+                style={styles.contextMenuItem}
+              >
+                Open
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -1408,9 +1879,94 @@ export default function App() {
               >
                 Close
               </button>
+              {tabs.some((t) => t.path === contextMenu.path) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tab = tabs.find((t) => t.path === contextMenu.path);
+                    setContextMenu(null);
+                    if (tab) {
+                      setActiveTabId(tab.id);
+                      setPathPrompt({ kind: "saveAs", tabId: tab.id });
+                      setPathPromptValue(tab.path);
+                      setPathPromptError(null);
+                    }
+                  }}
+                  className="scrinium-context-item"
+                  style={styles.contextMenuItem}
+                >
+                  Save As...
+                </button>
+              )}
               <hr style={styles.contextMenuSeparator} />
             </>
           )}
+          {contextMenu.type === "folder" && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  const folder = contextMenu.path;
+                  setContextMenu(null);
+                  beginNewFile(folder);
+                }}
+                className="scrinium-context-item"
+                style={styles.contextMenuItem}
+              >
+                New File...
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const folder = contextMenu.path;
+                  setContextMenu(null);
+                  beginNewFolder(folder);
+                }}
+                className="scrinium-context-item"
+                style={styles.contextMenuItem}
+              >
+                New Folder...
+              </button>
+              <hr style={styles.contextMenuSeparator} />
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              const { path, type } = contextMenu;
+              setContextMenu(null);
+              beginRename(path, type);
+            }}
+            className="scrinium-context-item"
+            style={styles.contextMenuItem}
+          >
+            Rename...
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const { path, type } = contextMenu;
+              setContextMenu(null);
+              setDeleteError(null);
+              setDeleteTarget({ path, type });
+            }}
+            className="scrinium-context-item"
+            style={styles.contextMenuItem}
+          >
+            Delete
+          </button>
+          <hr style={styles.contextMenuSeparator} />
+          <button
+            type="button"
+            onClick={() => {
+              setContextMenu(null);
+              void refreshFileTree(true);
+            }}
+            className="scrinium-context-item"
+            style={styles.contextMenuItem}
+          >
+            Refresh
+          </button>
           <button
             type="button"
             onClick={() => setContextMenu(null)}
@@ -1419,6 +1975,129 @@ export default function App() {
           >
             Cancel
           </button>
+        </div>
+      )}
+
+      {/* ===================== Path Prompt Dialog ===================== */}
+      {pathPrompt && promptMeta && (
+        <div
+          style={styles.modalBackdrop}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !pathPromptBusy) {
+              setPathPrompt(null);
+              setPathPromptError(null);
+            }
+          }}
+        >
+          <form
+            onSubmit={(e) => void handlePathPromptSubmit(e)}
+            style={styles.modalPanel}
+            role="dialog"
+            aria-modal="true"
+            aria-label={promptMeta.title}
+          >
+            <div style={styles.modalTitle}>{promptMeta.title}</div>
+            <div style={styles.modalText}>{promptMeta.help}</div>
+            <input
+              autoFocus
+              value={pathPromptValue}
+              onChange={(e) => {
+                setPathPromptValue(e.target.value);
+                if (pathPromptError) setPathPromptError(null);
+              }}
+              placeholder={promptMeta.placeholder}
+              style={styles.modalInput}
+              disabled={pathPromptBusy}
+            />
+            {pathPromptError && (
+              <div style={styles.modalError}>{pathPromptError}</div>
+            )}
+            <div style={styles.modalActions}>
+              <button
+                type="button"
+                onClick={() => {
+                  setPathPrompt(null);
+                  setPathPromptError(null);
+                }}
+                disabled={pathPromptBusy}
+                style={styles.btnGhostSmall}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={pathPromptBusy}
+                style={{
+                  ...styles.btnPrimary,
+                  opacity: pathPromptBusy ? 0.6 : 1,
+                  cursor: pathPromptBusy ? "default" : "pointer",
+                }}
+              >
+                {promptMeta.confirm}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ===================== Delete Confirmation ===================== */}
+      {deleteTarget && (
+        <div
+          style={styles.modalBackdrop}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !deleteBusy) {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }
+          }}
+        >
+          <div
+            style={styles.modalPanel}
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Delete ${deleteTarget.type}`}
+          >
+            <div style={styles.modalTitle}>
+              Delete {deleteTarget.type}
+            </div>
+            <div style={styles.modalText}>
+              Delete{" "}
+              <code style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                {deleteTarget.path}
+              </code>
+              ? This cannot be undone. Layer-1 protected paths and
+              delete-ratio limits are enforced by Rust and cannot be
+              overridden.
+            </div>
+            {deleteError && (
+              <div style={styles.modalError}>{deleteError}</div>
+            )}
+            <div style={styles.modalActions}>
+              <button
+                type="button"
+                onClick={() => {
+                  setDeleteTarget(null);
+                  setDeleteError(null);
+                }}
+                disabled={deleteBusy}
+                style={styles.btnGhostSmall}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleConfirmDelete()}
+                disabled={deleteBusy}
+                style={{
+                  ...styles.btnDanger,
+                  opacity: deleteBusy ? 0.6 : 1,
+                  cursor: deleteBusy ? "default" : "pointer",
+                }}
+              >
+                Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -2077,6 +2756,71 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 11,
     fontWeight: 600,
     cursor: "pointer",
+  },
+  btnDanger: {
+    height: 26,
+    padding: "0 12px",
+    background: "var(--ide-danger)",
+    border: "1px solid var(--ide-danger)",
+    borderRadius: 4,
+    color: "var(--ide-accent-fg)",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  modalBackdrop: {
+    position: "fixed",
+    inset: 0,
+    zIndex: 200,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: "var(--ide-backdrop)",
+  },
+  modalPanel: {
+    width: "min(440px, calc(100vw - 32px))",
+    padding: 16,
+    borderRadius: 8,
+    background: "var(--ide-side)",
+    border: "1px solid var(--ide-border-strong)",
+    boxShadow: "var(--ide-shadow-strong)",
+    display: "flex",
+    flexDirection: "column",
+    gap: 10,
+  },
+  modalTitle: {
+    fontSize: 13,
+    fontWeight: 600,
+    color: "var(--ide-text-strong)",
+  },
+  modalText: {
+    fontSize: 11,
+    lineHeight: 1.5,
+    color: "var(--ide-text-soft)",
+  },
+  modalInput: {
+    width: "100%",
+    height: 30,
+    padding: "0 9px",
+    background: "var(--ide-input-bg)",
+    border: "1px solid var(--ide-input-border)",
+    borderRadius: 4,
+    color: "var(--ide-text)",
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 11,
+    outline: "none",
+    boxSizing: "border-box",
+  },
+  modalError: {
+    fontSize: 11,
+    color: "var(--ide-danger)",
+    wordBreak: "break-word",
+  },
+  modalActions: {
+    display: "flex",
+    justifyContent: "flex-end",
+    gap: 8,
+    marginTop: 2,
   },
   searchInput: {
     width: "100%",

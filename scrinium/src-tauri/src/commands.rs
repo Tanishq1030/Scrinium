@@ -1,3 +1,4 @@
+use crate::policy::Policy;
 use crate::AppState;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -5,9 +6,9 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{BufRead, Write};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
 use tauri::State;
@@ -72,8 +73,30 @@ pub async fn write_workspace_file(
     rel_path: String,
     content: String,
     approval: Option<WriteApproval>,
+    create_only: Option<bool>,
 ) -> Result<WriteVerdict, String> {
     let root = state.root.clone();
+    write_workspace_file_impl(
+        &root,
+        &state.policy,
+        &rel_path,
+        &content,
+        approval,
+        create_only.unwrap_or(false),
+    )
+}
+
+fn write_workspace_file_impl(
+    root_path: &Path,
+    policy_mutex: &Mutex<Policy>,
+    rel_path: &str,
+    content: &str,
+    approval: Option<WriteApproval>,
+    create_only: bool,
+) -> Result<WriteVerdict, String> {
+    let root = root_path.to_path_buf();
+    let rel_path = rel_path.to_string();
+    let content = content.to_string();
 
     // --- Layer-1: workspace containment ---
     if !is_safe_relative_path(&rel_path) {
@@ -90,6 +113,12 @@ pub async fn write_workspace_file(
         });
     }
 
+    // Creating a new file must never overwrite an existing entry (including
+    // hidden/ignored files that are absent from the Explorer tree).
+    if create_only && fs::symlink_metadata(root.join(&rel_path)).is_ok() {
+        return Err(format!("File already exists: {rel_path}"));
+    }
+
     // Read existing content BEFORE acquiring the policy lock (no IO under the lock).
     let target = root.join(&rel_path);
     let before_bytes = fs::read(&target).unwrap_or_default();
@@ -99,7 +128,7 @@ pub async fn write_workspace_file(
     // Check protected paths and delete ratio, then snapshot the sidecar config.
     // The guard is dropped at the end of this block.
     let (layer1_allowed, audit_cfg) = {
-        let policy = state.policy.lock().map_err(|e| e.to_string())?;
+        let policy = policy_mutex.lock().map_err(|e| e.to_string())?;
         let verdict = policy
             .allow_write_with_existing(&rel_path, existing_content, &content)
             .map_err(|e| e.to_string())?;
@@ -526,6 +555,354 @@ pub async fn list_workspace_files(state: State<'_, AppState>) -> Result<Vec<File
     Ok(build_workspace_tree(&root, &root, 0))
 }
 
+/* ------------------------------------------------------------------ */
+/* Workspace lifecycle: create folder / rename / delete               */
+/* ------------------------------------------------------------------ */
+
+fn allowed_verdict(layer: &str) -> WriteVerdict {
+    WriteVerdict {
+        allowed: true,
+        layer: layer.into(),
+        decision: "allow".into(),
+        rule_ids: Vec::new(),
+        reason: None,
+        warning: None,
+    }
+}
+
+fn blocked_verdict(layer: &str, rule_id: &str, reason: String) -> WriteVerdict {
+    WriteVerdict {
+        allowed: false,
+        layer: layer.into(),
+        decision: "block".into(),
+        rule_ids: vec![rule_id.into()],
+        reason: Some(reason),
+        warning: None,
+    }
+}
+
+/// Clone the policy while holding the lock; all filesystem work and policy
+/// evaluation happen after the guard has been dropped.
+fn snapshot_policy(policy_mutex: &Mutex<Policy>) -> Result<Policy, String> {
+    policy_mutex
+        .lock()
+        .map(|policy| policy.clone())
+        .map_err(|e| e.to_string())
+}
+
+/// Resolve an existing workspace entry, rejecting symlinks, the workspace
+/// root itself, and anything whose canonical path escapes the root.
+fn resolve_existing_entry(root: &Path, rel_path: &str) -> Result<(PathBuf, fs::FileType), String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize workspace root: {e}"))?;
+    let candidate = root.join(rel_path);
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|_| format!("Path not found: {rel_path}"))?;
+
+    if metadata.file_type().is_symlink() {
+        return Err(format!(
+            "Symlinks are not managed by Scrinium: {rel_path}"
+        ));
+    }
+
+    let canonical = candidate
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve {rel_path}: {e}"))?;
+    if canonical == canonical_root {
+        return Err("Refusing to modify the workspace root".into());
+    }
+    if !canonical.starts_with(&canonical_root) {
+        return Err(format!("Path traversal attempt blocked: {rel_path}"));
+    }
+
+    Ok((canonical, metadata.file_type()))
+}
+
+/// Validate a not-yet-existing target path, ensuring its nearest existing
+/// ancestor resolves inside the workspace before creating parent folders.
+fn prepare_new_target(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize workspace root: {e}"))?;
+    let target = root.join(rel_path);
+
+    if fs::symlink_metadata(&target).is_ok() {
+        return Err(format!("Path already exists: {rel_path}"));
+    }
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| format!("Invalid target path: {rel_path}"))?;
+
+    let mut ancestor = parent;
+    while fs::symlink_metadata(ancestor).is_err() {
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("Invalid target path: {rel_path}"))?;
+    }
+
+    let canonical_ancestor = ancestor
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve parent of {rel_path}: {e}"))?;
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        return Err(format!("Path traversal attempt blocked: {rel_path}"));
+    }
+
+    fs::create_dir_all(parent)
+        .map_err(|e| format!("Failed to create parent directory for {rel_path}: {e}"))?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve parent of {rel_path}: {e}"))?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(format!("Path traversal attempt blocked: {rel_path}"));
+    }
+
+    Ok(target)
+}
+
+fn first_protected_in_dir(
+    policy: &Policy,
+    dir: &Path,
+    rel_dir: &str,
+) -> Result<Option<String>, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory {rel_dir}: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = format!("{rel_dir}/{name}");
+        if policy.is_protected(&child_rel) {
+            return Ok(Some(child_rel));
+        }
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if let Some(found) = first_protected_in_dir(policy, &entry.path(), &child_rel)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Apply Layer-1 write/delete policy to every file in a directory that is
+/// about to be removed. Any protected file or excessive line deletion blocks
+/// the whole delete, and this verdict is never overridable.
+fn deletion_block_reason(
+    policy: &Policy,
+    dir: &Path,
+    rel_dir: &str,
+) -> Result<Option<String>, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("Failed to read directory {rel_dir}: {e}"))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let child_rel = format!("{rel_dir}/{name}");
+        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+
+        if policy.is_protected(&child_rel) {
+            return Ok(Some(format!(
+                "Layer-1 write guard blocked protected path: {child_rel}"
+            )));
+        }
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            if let Some(reason) = deletion_block_reason(policy, &entry.path(), &child_rel)? {
+                return Ok(Some(reason));
+            }
+        } else if file_type.is_file() {
+            let bytes = fs::read(entry.path())
+                .map_err(|e| format!("Failed to inspect {child_rel}: {e}"))?;
+            let existing = std::str::from_utf8(&bytes).ok();
+            let verdict = policy
+                .allow_write_with_existing(&child_rel, existing, "")
+                .map_err(|e| e.to_string())?;
+            if !verdict.allowed {
+                return Ok(Some(verdict.reason.unwrap_or_else(|| {
+                    format!("Layer-1 delete guard blocked {child_rel}")
+                })));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn create_workspace_folder_impl(
+    root: &Path,
+    policy_mutex: &Mutex<Policy>,
+    rel_path: &str,
+) -> Result<WriteVerdict, String> {
+    if !is_safe_relative_path(rel_path) {
+        return Ok(blocked_verdict(
+            "layer-1",
+            "L1-PATH",
+            format!("Layer-1 write guard blocked path outside workspace: {rel_path}"),
+        ));
+    }
+
+    let policy = snapshot_policy(policy_mutex)?;
+    let allowed = policy
+        .allow_write_with_existing(rel_path, None, "")
+        .map_err(|e| e.to_string())?;
+    if !allowed.allowed {
+        return Ok(blocked_verdict(
+            "layer-1",
+            "L1-POLICY",
+            allowed
+                .reason
+                .unwrap_or_else(|| format!("Layer-1 policy blocked {rel_path}")),
+        ));
+    }
+
+    let target = prepare_new_target(root, rel_path)?;
+    fs::create_dir(&target).map_err(|e| format!("Failed to create folder {rel_path}: {e}"))?;
+    Ok(allowed_verdict("layer-1"))
+}
+
+fn rename_workspace_entry_impl(
+    root: &Path,
+    policy_mutex: &Mutex<Policy>,
+    old_path: &str,
+    new_path: &str,
+) -> Result<WriteVerdict, String> {
+    if !is_safe_relative_path(old_path) || !is_safe_relative_path(new_path) {
+        let blocked = if !is_safe_relative_path(old_path) {
+            old_path
+        } else {
+            new_path
+        };
+        return Ok(blocked_verdict(
+            "layer-1",
+            "L1-PATH",
+            format!("Layer-1 write guard blocked path outside workspace: {blocked}"),
+        ));
+    }
+
+    if old_path.trim() == new_path.trim() {
+        return Err("New path is the same as the current path".into());
+    }
+    if new_path.starts_with(&format!("{old_path}/")) {
+        return Err("Cannot move a folder into itself".into());
+    }
+
+    let (source, file_type) = resolve_existing_entry(root, old_path)?;
+    let policy = snapshot_policy(policy_mutex)?;
+
+    if policy.is_protected(old_path) || policy.is_protected(new_path) {
+        let blocked = if policy.is_protected(old_path) {
+            old_path
+        } else {
+            new_path
+        };
+        return Ok(blocked_verdict(
+            "layer-1",
+            "L1-POLICY",
+            format!("Layer-1 write guard blocked protected path: {blocked}"),
+        ));
+    }
+
+    if file_type.is_dir() {
+        if let Some(protected) = first_protected_in_dir(&policy, &source, old_path)? {
+            return Ok(blocked_verdict(
+                "layer-1",
+                "L1-POLICY",
+                format!("Layer-1 write guard blocked protected path: {protected}"),
+            ));
+        }
+    }
+
+    let target = prepare_new_target(root, new_path)?;
+    fs::rename(&source, &target)
+        .map_err(|e| format!("Failed to rename {old_path} to {new_path}: {e}"))?;
+    Ok(allowed_verdict("layer-1"))
+}
+
+fn delete_workspace_entry_impl(
+    root: &Path,
+    policy_mutex: &Mutex<Policy>,
+    rel_path: &str,
+) -> Result<WriteVerdict, String> {
+    if !is_safe_relative_path(rel_path) {
+        return Ok(blocked_verdict(
+            "layer-1",
+            "L1-PATH",
+            format!("Layer-1 write guard blocked path outside workspace: {rel_path}"),
+        ));
+    }
+
+    let (target, file_type) = resolve_existing_entry(root, rel_path)?;
+    let policy = snapshot_policy(policy_mutex)?;
+
+    if file_type.is_dir() {
+        if policy.is_protected(rel_path) {
+            return Ok(blocked_verdict(
+                "layer-1",
+                "L1-POLICY",
+                format!("Layer-1 write guard blocked protected path: {rel_path}"),
+            ));
+        }
+        if let Some(reason) = deletion_block_reason(&policy, &target, rel_path)? {
+            return Ok(blocked_verdict("layer-1", "L1-POLICY", reason));
+        }
+        fs::remove_dir_all(&target)
+            .map_err(|e| format!("Failed to delete directory {rel_path}: {e}"))?;
+    } else if file_type.is_file() {
+        let bytes = fs::read(&target).map_err(|e| format!("Failed to inspect {rel_path}: {e}"))?;
+        let existing = std::str::from_utf8(&bytes).ok();
+        let verdict = policy
+            .allow_write_with_existing(rel_path, existing, "")
+            .map_err(|e| e.to_string())?;
+        if !verdict.allowed {
+            return Ok(blocked_verdict(
+                "layer-1",
+                "L1-POLICY",
+                verdict
+                    .reason
+                    .unwrap_or_else(|| format!("Layer-1 delete guard blocked {rel_path}")),
+            ));
+        }
+        fs::remove_file(&target).map_err(|e| format!("Failed to delete file {rel_path}: {e}"))?;
+    } else {
+        return Err(format!("Unsupported file type: {rel_path}"));
+    }
+
+    Ok(allowed_verdict("layer-1"))
+}
+
+#[tauri::command]
+pub async fn create_workspace_folder(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<WriteVerdict, String> {
+    let root = state.root.clone();
+    create_workspace_folder_impl(&root, &state.policy, &rel_path)
+}
+
+#[tauri::command]
+pub async fn rename_workspace_entry(
+    state: State<'_, AppState>,
+    old_path: String,
+    new_path: String,
+) -> Result<WriteVerdict, String> {
+    let root = state.root.clone();
+    rename_workspace_entry_impl(&root, &state.policy, &old_path, &new_path)
+}
+
+#[tauri::command]
+pub async fn delete_workspace_entry(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<WriteVerdict, String> {
+    let root = state.root.clone();
+    delete_workspace_entry_impl(&root, &state.policy, &rel_path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,6 +986,164 @@ mod tests {
             call_sidecar_check_write(&missing_cfg, root, "src/main.rs", "rust", "", "fn main() {}"),
             SidecarVerdict::Unavailable(_)
         ));
+    }
+
+    const ALLOW_DELETE_POLICY: &str = r#"
+max_delete_ratio = 1.0
+locked_patterns = [".env", "*.env", "*.pem"]
+
+[audit]
+sidecarEnabled = false
+"#;
+
+    const STRICT_DELETE_POLICY: &str = r#"
+max_delete_ratio = 0.5
+locked_patterns = [".env", "*.env"]
+
+[audit]
+sidecarEnabled = false
+"#;
+
+    struct TempWorkspace {
+        root: PathBuf,
+    }
+
+    impl TempWorkspace {
+        fn new(tag: &str, policy: &str) -> Self {
+            let unique = format!(
+                "scrinium-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&root).expect("create temp workspace");
+            fs::write(root.join("anchor.policy.toml"), policy).expect("write test policy");
+            Self { root }
+        }
+
+        fn policy_mutex(&self) -> Mutex<Policy> {
+            Mutex::new(Policy::load_or_default(&self.root.join("anchor.policy.toml")))
+        }
+    }
+
+    impl Drop for TempWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn workspace_lifecycle_respects_layer1_paths_and_protected_files() {
+        let ws = TempWorkspace::new("lifecycle", ALLOW_DELETE_POLICY);
+        let policy = ws.policy_mutex();
+
+        let created = create_workspace_folder_impl(&ws.root, &policy, "src").expect("create folder");
+        assert!(created.allowed);
+        assert!(ws.root.join("src").is_dir());
+
+        assert!(create_workspace_folder_impl(&ws.root, &policy, "src").is_err());
+
+        let protected_folder =
+            create_workspace_folder_impl(&ws.root, &policy, ".env").expect("policy eval");
+        assert!(!protected_folder.allowed);
+        assert_eq!(protected_folder.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert!(!ws.root.join(".env").exists());
+
+        let escaped = create_workspace_folder_impl(&ws.root, &policy, "../outside")
+            .expect("policy eval");
+        assert!(!escaped.allowed);
+        assert_eq!(escaped.rule_ids, vec!["L1-PATH".to_string()]);
+
+        fs::write(ws.root.join("src/main.rs"), "fn main() {}\n").expect("seed file");
+        let renamed = rename_workspace_entry_impl(&ws.root, &policy, "src/main.rs", "src/app.rs")
+            .expect("rename");
+        assert!(renamed.allowed);
+        assert!(!ws.root.join("src/main.rs").exists());
+        assert!(ws.root.join("src/app.rs").is_file());
+
+        let traversal = rename_workspace_entry_impl(&ws.root, &policy, "src/app.rs", "../app.rs")
+            .expect("policy eval");
+        assert!(!traversal.allowed);
+        assert_eq!(traversal.rule_ids, vec!["L1-PATH".to_string()]);
+        assert!(ws.root.join("src/app.rs").is_file());
+
+        fs::write(ws.root.join(".env"), "SECRET=1\n").expect("seed protected");
+        let protected_rename =
+            rename_workspace_entry_impl(&ws.root, &policy, ".env", "env.backup")
+                .expect("policy eval");
+        assert!(!protected_rename.allowed);
+        assert_eq!(protected_rename.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert!(ws.root.join(".env").is_file());
+
+        let protected_delete = delete_workspace_entry_impl(&ws.root, &policy, ".env")
+            .expect("policy eval");
+        assert!(!protected_delete.allowed);
+        assert_eq!(protected_delete.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert!(ws.root.join(".env").is_file());
+
+        // A folder containing a protected file cannot be renamed or deleted.
+        fs::write(ws.root.join("src/.env"), "TOKEN=1\n").expect("seed nested protected");
+        let folder_rename =
+            rename_workspace_entry_impl(&ws.root, &policy, "src", "lib").expect("policy eval");
+        assert!(!folder_rename.allowed);
+        assert!(ws.root.join("src").is_dir());
+
+        let folder_delete =
+            delete_workspace_entry_impl(&ws.root, &policy, "src").expect("policy eval");
+        assert!(!folder_delete.allowed);
+        assert!(ws.root.join("src").is_dir());
+
+        fs::remove_file(ws.root.join("src/.env")).expect("remove nested protected");
+        let folder_deleted = delete_workspace_entry_impl(&ws.root, &policy, "src")
+            .expect("delete folder");
+        assert!(folder_deleted.allowed);
+        assert!(!ws.root.join("src").exists());
+    }
+
+    #[test]
+    fn delete_respects_max_delete_ratio_and_is_not_overridable() {
+        let ws = TempWorkspace::new("ratio", STRICT_DELETE_POLICY);
+        let policy = ws.policy_mutex();
+
+        fs::write(ws.root.join("notes.txt"), "one\ntwo\nthree\nfour\n").expect("seed notes");
+        let blocked = delete_workspace_entry_impl(&ws.root, &policy, "notes.txt")
+            .expect("policy eval");
+        assert!(!blocked.allowed);
+        assert_eq!(blocked.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert!(blocked.reason.unwrap_or_default().contains("delete ratio"));
+        assert!(ws.root.join("notes.txt").is_file());
+
+        fs::write(ws.root.join("empty.txt"), "").expect("seed empty");
+        let removed = delete_workspace_entry_impl(&ws.root, &policy, "empty.txt")
+            .expect("delete empty");
+        assert!(removed.allowed);
+        assert!(!ws.root.join("empty.txt").exists());
+    }
+
+    #[test]
+    fn create_only_write_never_overwrites_existing_files() {
+        let ws = TempWorkspace::new("create-only", ALLOW_DELETE_POLICY);
+        let policy = ws.policy_mutex();
+
+        let first = write_workspace_file_impl(&ws.root, &policy, "new.txt", "hello", None, true)
+            .expect("create new file");
+        assert!(first.allowed);
+
+        let second = write_workspace_file_impl(&ws.root, &policy, "new.txt", "overwrite", None, true);
+        assert!(second.is_err());
+        assert_eq!(
+            fs::read_to_string(ws.root.join("new.txt")).expect("read created file"),
+            "hello"
+        );
+
+        let protected = write_workspace_file_impl(&ws.root, &policy, ".env", "SECRET=1", None, true)
+            .expect("policy eval");
+        assert!(!protected.allowed);
+        assert_eq!(protected.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert!(!ws.root.join(".env").exists());
     }
 }
 
