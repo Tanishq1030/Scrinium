@@ -330,6 +330,14 @@ export default function App() {
   const [workspacePromptError, setWorkspacePromptError] = useState<string | null>(null);
   const [workspacePromptBusy, setWorkspacePromptBusy] = useState(false);
 
+  // Unsaved-buffer guard for closing tabs and switching workspaces.
+  const [unsavedConfirm, setUnsavedConfirm] = useState<
+    | { kind: "closeTab"; tabId: string }
+    | { kind: "switchWorkspace"; root: string }
+    | null
+  >(null);
+  const [unsavedBusy, setUnsavedBusy] = useState<"save" | "discard" | null>(null);
+
   // File & tab state
   const [fileTree, setFileTree] = useState<WorkspaceNode[]>([]);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
@@ -396,9 +404,10 @@ export default function App() {
     () => tabs.find((t) => t.id === activeTabId) ?? null,
     [tabs, activeTabId]
   );
+  const dirtyTabs = useMemo(() => tabs.filter((t) => t.dirty), [tabs]);
   const dirtyPaths = useMemo(
-    () => new Set(tabs.filter((t) => t.dirty).map((t) => t.path)),
-    [tabs]
+    () => new Set(dirtyTabs.map((t) => t.path)),
+    [dirtyTabs]
   );
   const isDirty = activeTab ? activeTab.dirty : false;
   const fileSearchMatchCount = useMemo(
@@ -664,9 +673,8 @@ export default function App() {
     openEditorFind();
   }, [findRequest, openEditorFind]);
 
-  const closeTab = useCallback(
-    (tabId: string, e?: React.MouseEvent) => {
-      if (e) e.stopPropagation();
+  const closeTabNow = useCallback(
+    (tabId: string) => {
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== tabId);
         if (activeTabId === tabId) {
@@ -677,6 +685,20 @@ export default function App() {
       });
     },
     [activeTabId]
+  );
+
+  const closeTab = useCallback(
+    (tabId: string, e?: React.MouseEvent) => {
+      if (e) e.stopPropagation();
+      const target = tabs.find((t) => t.id === tabId);
+      if (target?.dirty) {
+        setUnsavedBusy(null);
+        setUnsavedConfirm({ kind: "closeTab", tabId });
+        return;
+      }
+      closeTabNow(tabId);
+    },
+    [tabs, closeTabNow]
   );
 
   const updateActiveContent = useCallback(
@@ -896,14 +918,7 @@ export default function App() {
     return info;
   }, []);
 
-  async function handleWorkspaceSubmit(e: React.FormEvent) {
-    e.preventDefault();
-    if (workspacePromptBusy) return;
-    const path = workspacePromptValue.trim();
-    if (!path) {
-      setWorkspacePromptError("Enter a workspace folder path.");
-      return;
-    }
+  async function performWorkspaceSwitch(path: string) {
     setWorkspacePromptError(null);
     setWorkspacePromptBusy(true);
     try {
@@ -914,6 +929,83 @@ export default function App() {
       setWorkspacePromptError(err instanceof Error ? err.message : String(err));
     } finally {
       setWorkspacePromptBusy(false);
+    }
+  }
+
+  async function handleWorkspaceSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (workspacePromptBusy) return;
+    const path = workspacePromptValue.trim();
+    if (!path) {
+      setWorkspacePromptError("Enter a workspace folder path.");
+      return;
+    }
+    if (tabs.some((t) => t.dirty)) {
+      setWorkspacePromptError(null);
+      setUnsavedBusy(null);
+      setUnsavedConfirm({ kind: "switchWorkspace", root: path });
+      return;
+    }
+    await performWorkspaceSwitch(path);
+  }
+
+  async function handleUnsavedSave() {
+    if (!unsavedConfirm || unsavedBusy) return;
+    setUnsavedBusy("save");
+    try {
+      if (unsavedConfirm.kind === "closeTab") {
+        const tab = tabs.find((t) => t.id === unsavedConfirm.tabId);
+        if (!tab) {
+          setUnsavedConfirm(null);
+          return;
+        }
+        if (!tab.dirty) {
+          closeTabNow(tab.id);
+          setUnsavedConfirm(null);
+          return;
+        }
+        const verdict = await saveTab(tab, tab.path);
+        if (verdict?.allowed) {
+          closeTabNow(tab.id);
+        }
+        setUnsavedConfirm(null);
+        return;
+      }
+
+      const root = unsavedConfirm.root;
+      let allSaved = true;
+      for (const tab of dirtyTabs) {
+        const verdict = await saveTab(tab, tab.path);
+        if (!verdict?.allowed) {
+          allSaved = false;
+          break;
+        }
+      }
+      setUnsavedConfirm(null);
+      if (allSaved) {
+        await performWorkspaceSwitch(root);
+      } else {
+        // Close the picker so the governance panel and diagnostics are visible.
+        setWorkspacePromptOpen(false);
+      }
+    } finally {
+      setUnsavedBusy(null);
+    }
+  }
+
+  async function handleUnsavedDiscard() {
+    if (!unsavedConfirm || unsavedBusy) return;
+    const action = unsavedConfirm;
+    setUnsavedBusy("discard");
+    try {
+      setUnsavedConfirm(null);
+      if (action.kind === "closeTab") {
+        closeTabNow(action.tabId);
+      } else {
+        await performWorkspaceSwitch(action.root);
+      }
+    } finally {
+      setUnsavedBusy(null);
     }
   }
 
@@ -1281,6 +1373,12 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Modal dialogs trap shortcuts; Escape dismisses them.
+      if (unsavedConfirm) {
+        if (e.key === "Escape" && !unsavedBusy) {
+          setUnsavedConfirm(null);
+        }
+        return;
+      }
       if (pathPrompt || deleteTarget || workspacePromptOpen) {
         if (e.key === "Escape") {
           if (pathPrompt && !pathPromptBusy) {
@@ -1306,6 +1404,17 @@ export default function App() {
       ) {
         e.preventDefault();
         openWorkspacePrompt();
+        return;
+      }
+      // Close active tab (dirty tabs route through the unsaved-changes guard)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "w"
+      ) {
+        e.preventDefault();
+        if (activeTabId) closeTab(activeTabId);
         return;
       }
       // New file
@@ -1393,6 +1502,10 @@ export default function App() {
     pathPromptBusy,
     deleteTarget,
     deleteBusy,
+    unsavedConfirm,
+    unsavedBusy,
+    activeTabId,
+    closeTab,
   ]);
 
   useEffect(() => {
@@ -1437,6 +1550,10 @@ export default function App() {
           };
 
   const promptMeta = pathPrompt ? pathPromptMeta(pathPrompt) : null;
+  const unsavedCloseTab =
+    unsavedConfirm?.kind === "closeTab"
+      ? (tabs.find((t) => t.id === unsavedConfirm.tabId) ?? null)
+      : null;
 
   return (
     <div style={styles.shell}>
@@ -2705,6 +2822,15 @@ export default function App() {
               delete-ratio limits are enforced by Rust and cannot be
               overridden.
             </div>
+            {tabs.some(
+              (t) =>
+                t.dirty &&
+                isPathAffected(t.path, deleteTarget.path, deleteTarget.type)
+            ) && (
+              <div style={styles.modalError}>
+                Unsaved edits in open tabs under this entry will be discarded.
+              </div>
+            )}
             {deleteError && (
               <div style={styles.modalError}>{deleteError}</div>
             )}
@@ -2731,6 +2857,102 @@ export default function App() {
                 }}
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== Unsaved Changes Guard ===================== */}
+      {unsavedConfirm && (
+        <div
+          style={styles.modalBackdrop}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !unsavedBusy) {
+              setUnsavedConfirm(null);
+            }
+          }}
+        >
+          <div
+            className="scrinium-unsaved-dialog"
+            style={{
+              ...styles.modalPanel,
+              width: "min(480px, calc(100vw - 32px))",
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Unsaved Changes"
+          >
+            <div style={styles.modalTitle}>Unsaved Changes</div>
+            <div style={styles.modalText}>
+              {unsavedConfirm.kind === "closeTab" ? (
+                <>
+                  Save changes to{" "}
+                  <code style={styles.inlineCode}>
+                    {unsavedCloseTab?.path ?? "this file"}
+                  </code>{" "}
+                  before closing? Unsaved edits are lost if you discard them.
+                </>
+              ) : (
+                <>
+                  You have unsaved changes in {dirtyTabs.length} file
+                  {dirtyTabs.length === 1 ? "" : "s"}. Save them before
+                  switching workspaces? Unsaved edits are lost if you discard
+                  them.
+                </>
+              )}
+            </div>
+            {unsavedConfirm.kind === "switchWorkspace" && (
+              <div className="scrinium-unsaved-list" style={styles.unsavedList}>
+                {dirtyTabs.map((tab) => (
+                  <div key={tab.id} style={styles.unsavedItem}>
+                    {tab.path}
+                  </div>
+                ))}
+              </div>
+            )}
+            <div style={styles.modalActions}>
+              <button
+                type="button"
+                onClick={() => setUnsavedConfirm(null)}
+                disabled={unsavedBusy !== null}
+                style={styles.btnGhostSmall}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="scrinium-unsaved-discard"
+                onClick={() => void handleUnsavedDiscard()}
+                disabled={unsavedBusy !== null}
+                style={{
+                  ...styles.btnDanger,
+                  opacity: unsavedBusy ? 0.6 : 1,
+                  cursor: unsavedBusy ? "default" : "pointer",
+                }}
+              >
+                {unsavedBusy === "discard"
+                  ? "Discarding…"
+                  : unsavedConfirm.kind === "closeTab"
+                    ? "Discard"
+                    : "Discard All"}
+              </button>
+              <button
+                type="button"
+                className="scrinium-unsaved-save"
+                onClick={() => void handleUnsavedSave()}
+                disabled={unsavedBusy !== null}
+                style={{
+                  ...styles.btnPrimary,
+                  opacity: unsavedBusy ? 0.6 : 1,
+                  cursor: unsavedBusy ? "default" : "pointer",
+                }}
+              >
+                {unsavedBusy === "save"
+                  ? "Saving…"
+                  : unsavedConfirm.kind === "closeTab"
+                    ? "Save"
+                    : "Save All"}
               </button>
             </div>
           </div>
@@ -3401,6 +3623,29 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 11,
     color: "var(--ide-danger)",
     wordBreak: "break-word",
+  },
+  inlineCode: {
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 10.5,
+    color: "var(--ide-text)",
+    wordBreak: "break-all",
+  },
+  unsavedList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 3,
+    maxHeight: 140,
+    overflowY: "auto",
+    padding: "6px 8px",
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-border)",
+    borderRadius: 4,
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 10.5,
+    color: "var(--ide-text-soft)",
+  },
+  unsavedItem: {
+    wordBreak: "break-all",
   },
   modalActions: {
     display: "flex",

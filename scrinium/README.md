@@ -5,6 +5,7 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
 ## Features
 
 - **Workspace picker with persistence** — switch the open folder from the Explorer banner (`Switch`), `Ctrl+Shift+O`, the command palette, or Settings. Use the native folder dialog (`Browse...`) or paste an absolute path. The last valid workspace is saved to `settings.json` in the app config directory and restored on the next launch. Invalid or deleted folders fall back to the default workspace.
+- **Unsaved-buffer protection** — dirty tabs are marked in the tab strip and Explorer. Closing a dirty tab (`Ctrl+W`, the tab ×, context menu, or command palette) or switching workspaces prompts to **Save**, **Discard**, or **Cancel** (Save All / Discard All for workspace switches, with the affected paths listed). Saves still run through governance: a block or `require_approval` verdict leaves the tab open and dirty. The delete confirmation also warns when open tabs under the deleted entry have unsaved edits.
 - **Local Monaco editor** — Monaco and its workers are bundled by Vite (no CDN), with eight selectable theme palettes. Tabs are isolated by workspace-relative path and keep cursor/selection metadata in sync. Edits, cursor jumps, and search reveals all target the exact line and UTF-16 column Monaco expects.
 - **Broad language support** — 200+ extension mappings plus special filenames (`Makefile`, `Dockerfile`, `CMakeLists.txt`, ...). Unrecognized text extensions open as editable `plaintext` rather than failing. Additional Monarch grammars are built in for TOML, Zig, Nim, Nix, Haskell, OCaml, Erlang, Elm, Groovy, Makefile, CMake, Fish, AWK, V, Odin, and Gleam.
 - **Safe previews for every file type**
@@ -31,6 +32,7 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
 | --- | --- |
 | `Ctrl+S` | Save active file (through governance) |
 | `Ctrl+Shift+S` | Save As... |
+| `Ctrl+W` | Close active tab (prompts when the tab has unsaved changes) |
 | `Ctrl+N` | New file |
 | `Ctrl+P` | Quick open file |
 | `Ctrl+Shift+P` | Toggle command palette |
@@ -125,7 +127,7 @@ The selected workspace is stored as a canonical absolute path (without Windows `
 - macOS: `~/Library/Application Support/com.scrinium.app/settings.json`
 - Linux: `~/.config/com.scrinium.app/settings.json`
 
-On launch, a persisted folder that no longer exists is ignored and the default workspace is used. Switching workspaces resets open tabs, dirty buffers, diagnostics, pending approvals, search state, and audit logs before loading the new tree.
+On launch, a persisted folder that no longer exists is ignored and the default workspace is used. Switching workspaces resets open tabs, dirty buffers, diagnostics, pending approvals, search state, and audit logs before loading the new tree. If any tab has unsaved edits, a confirmation dialog lists the dirty files and offers **Save All**, **Discard All**, or **Cancel**; every save must be allowed by governance before the switch proceeds.
 
 ## Project layout
 
