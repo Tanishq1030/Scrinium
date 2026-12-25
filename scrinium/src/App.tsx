@@ -6,15 +6,24 @@ import {
   useState,
 } from "react";
 import Editor, { type Monaco } from "@monaco-editor/react";
+import FilePreview from "./components/FilePreview";
 import YggdrasilExplorer, {
   type WorkspaceNode,
 } from "./components/YggdrasilExplorer";
 import {
   scriniumIpc,
+  type WorkspaceInfo,
   type WriteVerdict,
   type WriteApproval,
   type WriteWorkspaceOptions,
 } from "./lib/ipc";
+import {
+  fileTypeLabel,
+  getFileType,
+  inferLanguage,
+  isSvgPath,
+  type FileViewKind,
+} from "./lib/fileTypes";
 import {
   THEMES,
   applyThemeToDocument,
@@ -35,9 +44,15 @@ type ActivityTab = "explorer" | "search" | "governance" | "settings";
 interface OpenTab {
   id: string;
   path: string;
+  /** Text buffer; empty for pure preview tabs. */
   content: string;
   savedContent: string;
   language: string;
+  kind: FileViewKind;
+  /** Source editor vs rendered preview (SVG tabs can toggle both). */
+  viewMode: "source" | "preview";
+  mime: string;
+  fileLabel: string;
   dirty: boolean;
   pinned: boolean;
 }
@@ -136,27 +151,68 @@ const MOCK_FILE_TREE: WorkspaceNode[] = [
   { name: "README.md", path: "README.md", type: "file" },
 ];
 
-const LANGUAGE_MAP: Record<string, string> = {
-  ".rs": "rust",
-  ".ts": "typescript",
-  ".tsx": "typescript",
-  ".js": "javascript",
-  ".jsx": "javascript",
-  ".py": "python",
-  ".toml": "toml",
-  ".json": "json",
-  ".md": "markdown",
-  ".css": "css",
-  ".html": "html",
-  ".yaml": "yaml",
-  ".yml": "yaml",
-  ".sh": "shell",
-  ".txt": "plaintext",
-};
+function tabMetaForPath(path: string): Pick<
+  OpenTab,
+  "kind" | "language" | "viewMode" | "mime" | "fileLabel"
+> {
+  const info = getFileType(path);
+  return {
+    kind: info.kind,
+    language: info.language,
+    // SVG opens rendered for quick inspection, with an "Edit Source" toggle.
+    viewMode: info.kind === "text" && !info.isSvg ? "source" : "preview",
+    mime: info.mime,
+    fileLabel: info.isSvg ? "SVG (XML)" : info.kind === "text" ? info.language : info.label,
+  };
+}
 
-function inferLanguage(filePath: string): string {
-  const ext = filePath.toLowerCase().slice(filePath.lastIndexOf("."));
-  return LANGUAGE_MAP[ext] ?? "plaintext";
+function previewOnlyTab(path: string, kind: FileViewKind): OpenTab {
+  const info = getFileType(path);
+  return {
+    id: path,
+    path,
+    content: "",
+    savedContent: "",
+    kind,
+    language: info.kind === kind ? info.language : kind,
+    viewMode: "preview",
+    mime: info.kind === kind ? info.mime : "application/octet-stream",
+    fileLabel: info.kind === kind ? info.label : `${kind} file`,
+    dirty: false,
+    pinned: false,
+  };
+}
+
+/** Update a tab's metadata when its path changes via rename. */
+function retargetTabForPath(tab: OpenTab, nextPath: string): OpenTab {
+  const meta = tabMetaForPath(nextPath);
+  if (tab.kind === "text") {
+    if (tab.dirty || meta.kind === "text") {
+      const info = getFileType(nextPath);
+      const language = info.kind === "text" ? info.language : "plaintext";
+      return {
+        ...tab,
+        id: nextPath,
+        path: nextPath,
+        kind: "text",
+        language,
+        fileLabel: info.kind === "text" ? fileTypeLabel(nextPath) : "plaintext",
+        mime: "text/plain",
+        viewMode: info.isSvg ? tab.viewMode : "source",
+      };
+    }
+    return {
+      ...previewOnlyTab(nextPath, meta.kind),
+      pinned: tab.pinned,
+    };
+  }
+
+  if (meta.kind !== "text") {
+    return { ...tab, ...meta, id: nextPath, path: nextPath, viewMode: "preview" };
+  }
+  // A media preview renamed to a text extension: fall back to a binary info
+  // view until the user reopens it as source.
+  return { ...previewOnlyTab(nextPath, "binary"), pinned: tab.pinned };
 }
 
 function normalizeRelPath(path: string): string {
@@ -259,8 +315,15 @@ export default function App() {
   const [findQuery, setFindQuery] = useState("");
   const [replaceQuery, setReplaceQuery] = useState("");
 
+  // Workspace state
+  const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
+  const [workspacePromptOpen, setWorkspacePromptOpen] = useState(false);
+  const [workspacePromptValue, setWorkspacePromptValue] = useState("");
+  const [workspacePromptError, setWorkspacePromptError] = useState<string | null>(null);
+  const [workspacePromptBusy, setWorkspacePromptBusy] = useState(false);
+
   // File & tab state
-  const [fileTree, setFileTree] = useState<WorkspaceNode[]>(MOCK_FILE_TREE);
+  const [fileTree, setFileTree] = useState<WorkspaceNode[]>([]);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -384,7 +447,7 @@ export default function App() {
 
   const openFile = useCallback(
     async (relPath: string) => {
-      const trimmed = relPath.trim();
+      const trimmed = normalizeRelPath(relPath);
       if (!trimmed) return;
 
       const existing = tabs.find((t) => t.path === trimmed);
@@ -393,17 +456,36 @@ export default function App() {
         return;
       }
 
+      const meta = tabMetaForPath(trimmed);
+      if (meta.kind !== "text") {
+        // Images, video, audio, PDFs and known binary files load lazily in
+        // FilePreview, so opening large media does not block the workbench.
+        const previewTab: OpenTab = {
+          id: trimmed,
+          path: trimmed,
+          content: "",
+          savedContent: "",
+          ...meta,
+          dirty: false,
+          pinned: false,
+        };
+        setTabs((prev) =>
+          prev.some((t) => t.path === trimmed) ? prev : [...prev, previewTab]
+        );
+        setActiveTabId(previewTab.id);
+        return;
+      }
+
       try {
         const content = await scriniumIpc.readWorkspaceFile(trimmed);
-        const language = inferLanguage(trimmed);
         const newTab: OpenTab = {
-          // Use the workspace-relative path as the stable tab id so opening the
-          // same file twice (including StrictMode double effects) cannot duplicate it.
+          // The workspace-relative path is both the stable tab id and the
+          // Monaco model path, so opening a file twice cannot duplicate it.
           id: trimmed,
           path: trimmed,
           content,
           savedContent: content,
-          language,
+          ...meta,
           dirty: false,
           pinned: false,
         };
@@ -412,21 +494,13 @@ export default function App() {
         );
         setActiveTabId(newTab.id);
       } catch {
-        setAuditLog((prev) => [
-          {
-            time: new Date().toLocaleTimeString([], {
-              hour: "2-digit",
-              minute: "2-digit",
-              second: "2-digit",
-            }),
-            path: trimmed,
-            decision: "block",
-            ruleIds: [],
-            layer: "layer-1",
-            tone: "error",
-          },
-          ...prev.slice(0, 49),
-        ]);
+        // Unknown extensions may still be binary (not valid UTF-8). Open a
+        // read-only preview instead of failing silently.
+        const fallbackTab = previewOnlyTab(trimmed, "binary");
+        setTabs((prev) =>
+          prev.some((t) => t.path === trimmed) ? prev : [...prev, fallbackTab]
+        );
+        setActiveTabId(fallbackTab.id);
       }
     },
     [tabs]
@@ -464,6 +538,15 @@ export default function App() {
     [activeTabId, activeTab?.path, pendingApproval]
   );
 
+  const setTabViewMode = useCallback(
+    (tabId: string, viewMode: OpenTab["viewMode"]) => {
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, viewMode } : t))
+      );
+    },
+    []
+  );
+
   const saveTab = useCallback(
     async (
       tab: OpenTab,
@@ -471,6 +554,7 @@ export default function App() {
       opts?: { approveOverride?: boolean; createOnly?: boolean }
     ): Promise<WriteVerdict | null> => {
       const path = normalizeRelPath(targetPath);
+      if (tab.kind !== "text") return null;
       const approveOverride = opts?.approveOverride ?? false;
       const approval: WriteApproval | undefined =
         approveOverride &&
@@ -503,18 +587,24 @@ export default function App() {
           setPendingApproval(null);
           removeDiagnostic(path);
           setTabs((prev) =>
-            prev.map((t) =>
-              t.id === tab.id
-                ? {
-                    ...t,
-                    id: path,
-                    path,
-                    language: inferLanguage(path),
-                    savedContent: tab.content,
-                    dirty: t.content !== tab.content,
-                  }
-                : t
-            )
+            prev.map((t) => {
+              if (t.id !== tab.id) return t;
+              const info = getFileType(path);
+              const language = info.kind === "text" ? info.language : "plaintext";
+              return {
+                ...t,
+                id: path,
+                path,
+                kind: "text" as const,
+                language,
+                fileLabel:
+                  info.kind === "text" ? fileTypeLabel(path) : "plaintext",
+                mime: "text/plain",
+                viewMode: info.isSvg ? t.viewMode : "source",
+                savedContent: tab.content,
+                dirty: t.content !== tab.content,
+              };
+            })
           );
           setActiveTabId((current) => (current === tab.id ? path : current));
           void refreshFileTree(false);
@@ -586,11 +676,108 @@ export default function App() {
 
   const saveFile = useCallback(
     async (approveOverride = false) => {
-      if (!activeTab) return;
+      if (!activeTab || activeTab.kind !== "text") return;
       await saveTab(activeTab, activeTab.path, { approveOverride });
     },
     [activeTab, saveTab]
   );
+
+  const approvePending = useCallback(async () => {
+    if (!pendingApproval) return;
+    const path = normalizeRelPath(pendingApproval.path);
+    const tab = tabs.find((t) => t.path === path && t.kind === "text");
+    if (!tab) return;
+    setActiveTabId(tab.id);
+    await saveTab(tab, path, { approveOverride: true });
+  }, [pendingApproval, tabs, saveTab]);
+
+  /* ------------------------------------------------------------------ */
+  /* Workspace switching                                                 */
+  /* ------------------------------------------------------------------ */
+
+  const openWorkspacePrompt = useCallback(() => {
+    setWorkspacePromptValue(workspaceInfo?.root ?? "");
+    setWorkspacePromptError(null);
+    setWorkspacePromptOpen(true);
+  }, [workspaceInfo]);
+
+  const switchWorkspace = useCallback(async (root: string) => {
+    const info = await scriniumIpc.openWorkspace(root);
+    setWorkspaceInfo(info);
+    // Everything below is scoped to the previous workspace: tabs, dirty
+    // buffers, approvals, diagnostics, and logs must not leak across roots.
+    setTabs([]);
+    setActiveTabId(null);
+    setPendingApproval(null);
+    setDiagnostics([]);
+    setAuditLog([]);
+    setLastVerdict(null);
+    setContextMenu(null);
+    setExplorerFilter("");
+    setFindReplaceOpen(false);
+    setFindQuery("");
+    setReplaceQuery("");
+    setQuickOpenOpen(false);
+    setQuickOpenQuery("");
+    setCommandPaletteOpen(false);
+    setCommandPaletteQuery("");
+    setPathPrompt(null);
+    setPathPromptError(null);
+    setDeleteTarget(null);
+    setDeleteError(null);
+    try {
+      const nodes = await scriniumIpc.listWorkspaceFiles();
+      setFileTree(nodes);
+    } catch {
+      setFileTree([]);
+    }
+    return info;
+  }, []);
+
+  async function handleWorkspaceSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (workspacePromptBusy) return;
+    const path = workspacePromptValue.trim();
+    if (!path) {
+      setWorkspacePromptError("Enter a workspace folder path.");
+      return;
+    }
+    setWorkspacePromptError(null);
+    setWorkspacePromptBusy(true);
+    try {
+      await switchWorkspace(path);
+      setWorkspacePromptOpen(false);
+      setWorkspacePromptValue("");
+    } catch (err) {
+      setWorkspacePromptError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setWorkspacePromptBusy(false);
+    }
+  }
+
+  async function handleBrowseWorkspace() {
+    if (scriniumIpc.transport !== "tauri") {
+      setWorkspacePromptError(
+        "Native folder picker is available in the desktop app. Enter a folder path manually here."
+      );
+      return;
+    }
+    try {
+      const { open } = await import("@tauri-apps/plugin-dialog");
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        title: "Open Workspace Folder",
+      });
+      const picked = Array.isArray(selected) ? selected[0] : selected;
+      if (typeof picked === "string" && picked) {
+        setWorkspacePromptValue(picked);
+        setWorkspacePromptError(null);
+      }
+    } catch (err) {
+      setWorkspacePromptError(err instanceof Error ? err.message : String(err));
+    }
+  }
 
   const beginNewFile = useCallback((baseDir = "") => {
     const prefix = baseDir ? `${baseDir.replace(/\/+$/, "")}/` : "";
@@ -616,7 +803,7 @@ export default function App() {
   );
 
   const beginSaveAs = useCallback(() => {
-    if (!activeTab) return;
+    if (!activeTab || activeTab.kind !== "text") return;
     setPathPrompt({ kind: "saveAs", tabId: activeTab.id });
     setPathPromptValue(activeTab.path);
     setPathPromptError(null);
@@ -677,7 +864,11 @@ export default function App() {
             path: target,
             content: "",
             savedContent: "",
+            kind: "text",
             language: inferLanguage(target),
+            viewMode: "source",
+            mime: "text/plain",
+            fileLabel: fileTypeLabel(target),
             dirty: true,
             pinned: false,
           };
@@ -762,12 +953,7 @@ export default function App() {
             prev.map((t) => {
               if (!isPathAffected(t.path, oldPath, nodeType)) return t;
               const nextPath = rebasePath(t.path, oldPath, target, nodeType);
-              return {
-                ...t,
-                id: nextPath,
-                path: nextPath,
-                language: inferLanguage(nextPath),
-              };
+              return retargetTabForPath(t, nextPath);
             })
           );
           if (activeWasAffected && affectedActivePath) {
@@ -820,6 +1006,8 @@ export default function App() {
           id: target,
           path: target,
           language: inferLanguage(target),
+          fileLabel: fileTypeLabel(target),
+          viewMode: isSvgPath(target) ? tab.viewMode : "source",
           dirty: true,
         };
         setPendingApproval(null);
@@ -907,29 +1095,31 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    scriniumIpc
-      .listWorkspaceFiles()
-      .then((nodes) => {
+    (async () => {
+      try {
+        const info = await scriniumIpc.getWorkspaceInfo();
+        if (cancelled) return;
+        setWorkspaceInfo(info);
+        const nodes = await scriniumIpc.listWorkspaceFiles();
         if (cancelled) return;
         setFileTree(nodes);
-        // Boot tab: open the policy file only when this workspace has one.
-        if (flattenFiles(nodes).some((file) => file.path === "anchor.policy.toml")) {
-          void openFile("anchor.policy.toml");
+      } catch {
+        // Keep a graceful state if the host cannot describe the workspace.
+        // The built-in tree is only ever a fallback for the browser mock.
+        if (!cancelled) {
+          setFileTree(scriniumIpc.transport === "mock" ? MOCK_FILE_TREE : []);
         }
-      })
-      .catch(() => {
-        // Keep the built-in fallback tree if listing is unavailable.
-      });
+      }
+    })();
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Modal dialogs trap shortcuts; Escape dismisses them.
-      if (pathPrompt || deleteTarget) {
+      if (pathPrompt || deleteTarget || workspacePromptOpen) {
         if (e.key === "Escape") {
           if (pathPrompt && !pathPromptBusy) {
             setPathPrompt(null);
@@ -939,7 +1129,21 @@ export default function App() {
             setDeleteTarget(null);
             setDeleteError(null);
           }
+          if (workspacePromptOpen && !workspacePromptBusy) {
+            setWorkspacePromptOpen(false);
+            setWorkspacePromptError(null);
+          }
         }
+        return;
+      }
+      // Switch workspace
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "o"
+      ) {
+        e.preventDefault();
+        openWorkspacePrompt();
         return;
       }
       // New file
@@ -1004,6 +1208,9 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    workspacePromptOpen,
+    workspacePromptBusy,
+    openWorkspacePrompt,
     commandPaletteOpen,
     quickOpenOpen,
     findReplaceOpen,
@@ -1131,6 +1338,21 @@ export default function App() {
 
         {activityTab === "explorer" && (
           <div style={styles.sidebarBody}>
+            <button
+              type="button"
+              onClick={openWorkspacePrompt}
+              title={workspaceInfo?.root ?? "Choose a workspace folder"}
+              style={styles.workspaceBanner}
+              aria-label="Switch workspace"
+            >
+              <span style={styles.workspaceBannerText}>
+                <span style={styles.workspaceBannerLabel}>WORKSPACE</span>
+                <span style={styles.workspaceBannerName}>
+                  {workspaceInfo?.name ?? "Loading…"}
+                </span>
+              </span>
+              <span style={styles.workspaceBannerAction}>Switch</span>
+            </button>
             <div style={styles.explorerHeader}>
               <button
                 type="button"
@@ -1264,10 +1486,10 @@ export default function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => void saveFile(true)}
+                  onClick={() => void approvePending()}
                   style={styles.btnApprove}
                 >
-                  Approve & Write
+                  Approve &amp; Write
                 </button>
                 <button
                   type="button"
@@ -1338,17 +1560,46 @@ export default function App() {
         {activityTab === "settings" && (
           <div style={styles.sidebarBody}>
             <div style={styles.settingsSection}>
+              <div style={styles.settingsTitle}>Workspace</div>
+              <div style={styles.settingsDesc}>
+                The open folder is remembered on this device and restored on
+                the next launch.
+              </div>
+              <div style={styles.workspaceRootBox} title={workspaceInfo?.root ?? ""}>
+                <code style={styles.workspaceRootPath}>
+                  {workspaceInfo?.root ?? "Not loaded"}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={openWorkspacePrompt}
+                style={styles.btnPrimary}
+              >
+                Switch Workspace...
+              </button>
+            </div>
+
+            <div style={styles.settingsDivider} />
+
+            <div style={styles.settingsSection}>
               <div style={styles.settingsTitle}>Scrinium Policy</div>
               <div style={styles.settingsDesc}>
                 anchor.policy.toml governs Layer-1 and Layer-2 write guards.
               </div>
-              <button
-                type="button"
-                onClick={() => void openFile("anchor.policy.toml")}
-                style={styles.btnPrimary}
-              >
-                Open anchor.policy.toml
-              </button>
+              {workspaceInfo?.policyPath ? (
+                <button
+                  type="button"
+                  onClick={() => void openFile("anchor.policy.toml")}
+                  style={styles.btnPrimary}
+                >
+                  Open anchor.policy.toml
+                </button>
+              ) : (
+                <div style={styles.settingsFoot}>
+                  No anchor.policy.toml in this workspace — default Layer-1
+                  policy applies.
+                </div>
+              )}
             </div>
 
             <div style={styles.settingsDivider} />
@@ -1497,8 +1748,26 @@ export default function App() {
           {/* Editor Mount */}
           <div style={styles.editorMount}>
             {activeTab ? (
+              activeTab.kind !== "text" ? (
+                <FilePreview
+                  key={`${activeTab.path}:preview`}
+                  path={activeTab.path}
+                  kind={activeTab.kind}
+                  mime={activeTab.mime}
+                />
+              ) : activeTab.viewMode === "preview" ? (
+                <FilePreview
+                  key={`${activeTab.path}:svg`}
+                  path={activeTab.path}
+                  kind={activeTab.kind}
+                  mime={activeTab.mime}
+                  svgContent={activeTab.content}
+                  onEditSource={() => setTabViewMode(activeTab.id, "source")}
+                />
+              ) : (
               <Editor
                 height="100%"
+                path={activeTab.path}
                 beforeMount={handleEditorBeforeMount}
                 theme={monacoThemeName(theme.id)}
                 language={activeTab.language}
@@ -1521,6 +1790,13 @@ export default function App() {
                       endCol: sel.endColumn,
                     });
                   });
+                  editor.onDidChangeModel(() => {
+                    const pos = editor.getPosition();
+                    if (pos) {
+                      setCursorPos({ line: pos.lineNumber, column: pos.column });
+                    }
+                    setSelectionRange(null);
+                  });
                 }}
                 options={{
                   fontSize: 13,
@@ -1536,11 +1812,14 @@ export default function App() {
                   renderWhitespace: "boundary",
                 }}
               />
+              )
             ) : (
               <div style={styles.emptyState}>
                 <span style={{ fontSize: 24, color: "var(--ide-border-strong)" }}>▢</span>
                 <p style={{ color: "var(--ide-muted)", marginTop: 8 }}>
-                  Open a file from the Explorer or press Ctrl+P
+                  {workspaceInfo
+                    ? `${workspaceInfo.name} — open a file from the Explorer or press Ctrl+P`
+                    : "Loading workspace…"}
                 </p>
               </div>
             )}
@@ -1560,7 +1839,7 @@ export default function App() {
               </p>
               <button
                 type="button"
-                onClick={() => void saveFile(true)}
+                onClick={() => void approvePending()}
                 style={styles.btnApproveInline}
               >
                 Approve &amp; Write
@@ -1696,21 +1975,44 @@ export default function App() {
       <footer style={styles.statusBar}>
         <div style={styles.statusLeft}>
           <span style={styles.statusItem}>
-            {activeTab?.language ?? "plaintext"}
+            {activeTab ? activeTab.fileLabel : "plaintext"}
           </span>
-          <span style={styles.statusItem}>
-            Ln {cursorPos.line}, Col {cursorPos.column}
-          </span>
-          {selectionRange &&
-            (selectionRange.startLine !== selectionRange.endLine ||
-              selectionRange.startCol !== selectionRange.endCol) && (
+          {activeTab?.kind === "text" && activeTab.viewMode === "source" ? (
+            <>
               <span style={styles.statusItem}>
-                Sel {selectionRange.startLine}:{selectionRange.startCol}–
-                {selectionRange.endLine}:{selectionRange.endCol}
+                Ln {cursorPos.line}, Col {cursorPos.column}
               </span>
-            )}
-          <span style={styles.statusItem}>UTF-8</span>
-          <span style={styles.statusItem}>Spaces: 2</span>
+              {selectionRange &&
+                (selectionRange.startLine !== selectionRange.endLine ||
+                  selectionRange.startCol !== selectionRange.endCol) && (
+                  <span style={styles.statusItem}>
+                    Sel {selectionRange.startLine}:{selectionRange.startCol}–
+                    {selectionRange.endLine}:{selectionRange.endCol}
+                  </span>
+                )}
+              <span style={styles.statusItem}>UTF-8</span>
+              <span style={styles.statusItem}>Spaces: 2</span>
+            </>
+          ) : activeTab ? (
+            <span style={styles.statusItem}>Read-only preview</span>
+          ) : null}
+          {activeTab?.kind === "text" && isSvgPath(activeTab.path) && (
+            <button
+              type="button"
+              onClick={() =>
+                setTabViewMode(
+                  activeTab.id,
+                  activeTab.viewMode === "preview" ? "source" : "preview"
+                )
+              }
+              style={styles.statusActionBtn}
+              title="Toggle SVG preview and XML source"
+            >
+              {activeTab.viewMode === "preview"
+                ? "Edit SVG Source"
+                : "Preview SVG"}
+            </button>
+          )}
         </div>
         <div style={styles.statusRight}>
           <span style={{ ...styles.statusItem, opacity: 0.8 }}>
@@ -1731,7 +2033,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => void saveFile(false)}
-            disabled={!activeTab || !isDirty}
+            disabled={!activeTab || activeTab.kind !== "text" || !isDirty}
             style={{
               ...styles.statusSaveBtn,
               background: isDirty
@@ -1742,9 +2044,17 @@ export default function App() {
                 : "var(--ide-status-fg)",
               opacity: isDirty ? 1 : activeTab ? 0.75 : 0.45,
             }}
-            title="Save (Ctrl+S)"
+            title={
+              activeTab && activeTab.kind !== "text"
+                ? "Media and binary previews are read-only"
+                : "Save (Ctrl+S)"
+            }
           >
-            {isDirty ? "● Save" : "Saved"}
+            {activeTab?.kind !== "text" && activeTab
+              ? "Preview"
+              : isDirty
+                ? "● Save"
+                : "Saved"}
           </button>
         </div>
       </footer>
@@ -1764,6 +2074,7 @@ export default function App() {
               {[
                 { label: "Save File", action: () => void saveFile(false), hint: "Ctrl+S" },
                 { label: "Save As...", action: beginSaveAs, hint: "Ctrl+Shift+S" },
+                { label: "Switch Workspace...", action: openWorkspacePrompt, hint: "Ctrl+Shift+O" },
                 { label: "Open File", action: () => setQuickOpenOpen(true), hint: "Ctrl+P" },
                 { label: "New File", action: () => beginNewFile(), hint: "Ctrl+N" },
                 { label: "New Folder", action: () => beginNewFolder(), hint: "" },
@@ -1879,7 +2190,9 @@ export default function App() {
               >
                 Close
               </button>
-              {tabs.some((t) => t.path === contextMenu.path) && (
+              {tabs.some(
+                (t) => t.path === contextMenu.path && t.kind === "text"
+              ) && (
                 <button
                   type="button"
                   onClick={() => {
@@ -1975,6 +2288,99 @@ export default function App() {
           >
             Cancel
           </button>
+        </div>
+      )}
+
+      {/* ===================== Workspace Picker ===================== */}
+      {workspacePromptOpen && (
+        <div
+          style={styles.modalBackdrop}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !workspacePromptBusy) {
+              setWorkspacePromptOpen(false);
+              setWorkspacePromptError(null);
+            }
+          }}
+        >
+          <form
+            onSubmit={(e) => void handleWorkspaceSubmit(e)}
+            style={{ ...styles.modalPanel, width: "min(560px, calc(100vw - 32px))" }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Switch Workspace"
+          >
+            <div style={styles.modalTitle}>Switch Workspace</div>
+            <div style={styles.modalText}>
+              Choose the folder to open as a workspace. Tabs, diagnostics, and
+              governance logs reset for the new folder. The choice is
+              remembered on this device for the next launch.
+            </div>
+            <div style={styles.workspacePickerRow}>
+              <input
+                autoFocus
+                value={workspacePromptValue}
+                onChange={(e) => {
+                  setWorkspacePromptValue(e.target.value);
+                  if (workspacePromptError) setWorkspacePromptError(null);
+                }}
+                placeholder="C:\path\to\project or /home/user/project"
+                aria-label="Workspace folder path"
+                style={{ ...styles.modalInput, flex: 1, minWidth: 0 }}
+                disabled={workspacePromptBusy}
+              />
+              <button
+                type="button"
+                onClick={() => void handleBrowseWorkspace()}
+                disabled={workspacePromptBusy}
+                style={styles.btnGhostSmall}
+                title="Pick a folder with the native dialog"
+              >
+                Browse...
+              </button>
+            </div>
+            <div style={styles.modalHint}>
+              {scriniumIpc.transport === "tauri"
+                ? "Use Browse... for the native folder picker, or paste an absolute folder path."
+                : "Browser mock mode: enter any folder path. The native folder picker is available in the desktop app."}
+            </div>
+            {workspaceInfo && (
+              <div style={styles.modalHint}>
+                Current workspace:{" "}
+                <code style={{ fontFamily: "'JetBrains Mono', monospace" }}>
+                  {workspaceInfo.root}
+                </code>
+              </div>
+            )}
+            {workspacePromptError && (
+              <div style={styles.modalError} role="alert">
+                {workspacePromptError}
+              </div>
+            )}
+            <div style={styles.modalActions}>
+              <button
+                type="button"
+                onClick={() => {
+                  setWorkspacePromptOpen(false);
+                  setWorkspacePromptError(null);
+                }}
+                disabled={workspacePromptBusy}
+                style={styles.btnGhostSmall}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={workspacePromptBusy}
+                style={{
+                  ...styles.btnPrimary,
+                  opacity: workspacePromptBusy ? 0.6 : 1,
+                  cursor: workspacePromptBusy ? "default" : "pointer",
+                }}
+              >
+                {workspacePromptBusy ? "Opening…" : "Open Workspace"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 
@@ -2849,6 +3255,85 @@ const styles: Record<string, React.CSSProperties> = {
     textAlign: "left",
     cursor: "pointer",
     borderRadius: 4,
+  },
+  workspaceBanner: {
+    width: "100%",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    padding: "7px 9px",
+    marginBottom: 8,
+    background: "var(--ide-side)",
+    border: "1px solid var(--ide-border-strong)",
+    borderRadius: 5,
+    color: "var(--ide-text)",
+    cursor: "pointer",
+    textAlign: "left",
+    boxSizing: "border-box",
+  },
+  workspaceBannerText: {
+    display: "flex",
+    flexDirection: "column",
+    minWidth: 0,
+    gap: 2,
+  },
+  workspaceBannerLabel: {
+    fontSize: 8,
+    fontWeight: 700,
+    letterSpacing: "0.1em",
+    color: "var(--ide-muted)",
+  },
+  workspaceBannerName: {
+    fontSize: 11,
+    fontWeight: 600,
+    color: "var(--ide-text-strong)",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  workspaceBannerAction: {
+    fontSize: 10,
+    fontWeight: 600,
+    color: "var(--ide-accent)",
+    flexShrink: 0,
+  },
+  workspaceRootBox: {
+    padding: "6px 8px",
+    marginBottom: 8,
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-border)",
+    borderRadius: 4,
+    overflowX: "auto",
+  },
+  workspaceRootPath: {
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 10,
+    color: "var(--ide-text-soft)",
+    whiteSpace: "nowrap",
+  },
+  workspacePickerRow: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+  },
+  modalHint: {
+    fontSize: 10,
+    lineHeight: 1.5,
+    color: "var(--ide-muted)",
+    wordBreak: "break-word",
+  },
+  statusActionBtn: {
+    height: 18,
+    padding: "0 7px",
+    border: "1px solid var(--ide-status-btn-bg)",
+    borderRadius: 3,
+    background: "var(--ide-status-btn-bg)",
+    color: "var(--ide-status-fg)",
+    fontSize: 10,
+    fontWeight: 600,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
   },
 };
 

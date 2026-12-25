@@ -1,5 +1,5 @@
-use crate::policy::Policy;
-use crate::AppState;
+use crate::policy::{AuditSidecarConfig, Policy};
+use crate::{AppState, WorkspaceInfo, WorkspaceRuntime};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,10 +8,13 @@ use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use tauri::State;
+
+/// Upper bound for a single in-memory media/binary preview.
+const MAX_PREVIEW_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,10 +66,62 @@ fn is_safe_relative_path(rel_path: &str) -> bool {
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
+/* ------------------------------------------------------------------ */
+/* Workspace selection + persistence                                  */
+/* ------------------------------------------------------------------ */
+
+#[tauri::command]
+pub async fn get_workspace_info(state: State<'_, AppState>) -> Result<WorkspaceInfo, String> {
+    let workspace = state.snapshot_workspace()?;
+    Ok(workspace.info())
+}
+
+#[tauri::command]
+pub async fn open_workspace(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<WorkspaceInfo, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Workspace path is empty".into());
+    }
+
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute() {
+        return Err("Workspace path must be an absolute folder path".into());
+    }
+    if !candidate.is_dir() {
+        return Err(format!("Workspace folder not found: {}", candidate.display()));
+    }
+
+    let root = crate::clean_canonical_path(
+        candidate
+            .canonicalize()
+            .map_err(|e| format!("Failed to resolve workspace folder: {e}"))?,
+    );
+    let policy = Policy::load_or_default(&root.join("anchor.policy.toml"));
+
+    // Do filesystem work before taking the state lock; the critical section
+    // only swaps the in-memory workspace snapshot.
+    crate::save_persisted_workspace(&state.config_path, &root)?;
+
+    let next = {
+        let mut workspace = state
+            .workspace
+            .lock()
+            .map_err(|_| "Workspace state lock poisoned".to_string())?;
+        workspace.root = root;
+        workspace.policy = policy;
+        workspace.clone()
+    };
+
+    Ok(next.info())
+}
+
 /// Orchestrated write: Layer-1 policy → Layer-2 audit sidecar → disk write.
 ///
-/// The policy lock is only held for the in-memory Layer-1 evaluation; file IO
-/// and the sidecar IPC happen outside the lock.
+/// The workspace snapshot (root + policy + resource directory) is cloned under
+/// a short lock; file IO and sidecar IPC happen entirely after it is released.
 #[tauri::command]
 pub async fn write_workspace_file(
     state: State<'_, AppState>,
@@ -75,10 +130,9 @@ pub async fn write_workspace_file(
     approval: Option<WriteApproval>,
     create_only: Option<bool>,
 ) -> Result<WriteVerdict, String> {
-    let root = state.root.clone();
+    let workspace = state.snapshot_workspace()?;
     write_workspace_file_impl(
-        &root,
-        &state.policy,
+        &workspace,
         &rel_path,
         &content,
         approval,
@@ -87,14 +141,13 @@ pub async fn write_workspace_file(
 }
 
 fn write_workspace_file_impl(
-    root_path: &Path,
-    policy_mutex: &Mutex<Policy>,
+    workspace: &WorkspaceRuntime,
     rel_path: &str,
     content: &str,
     approval: Option<WriteApproval>,
     create_only: bool,
 ) -> Result<WriteVerdict, String> {
-    let root = root_path.to_path_buf();
+    let root = workspace.root.clone();
     let rel_path = rel_path.to_string();
     let content = content.to_string();
 
@@ -124,16 +177,12 @@ fn write_workspace_file_impl(
     let before_bytes = fs::read(&target).unwrap_or_default();
     let existing_content = std::str::from_utf8(&before_bytes).ok();
 
-    // --- Layer-1: protected paths + delete ratio ---
-    // Check protected paths and delete ratio, then snapshot the sidecar config.
-    // The guard is dropped at the end of this block.
-    let (layer1_allowed, audit_cfg) = {
-        let policy = policy_mutex.lock().map_err(|e| e.to_string())?;
-        let verdict = policy
-            .allow_write_with_existing(&rel_path, existing_content, &content)
-            .map_err(|e| e.to_string())?;
-        (verdict, policy.audit_config())
-    };
+    // --- Layer-1: protected paths + delete ratio (pure in-memory) ---
+    let policy = &workspace.policy;
+    let audit_cfg = policy.audit_config();
+    let layer1_allowed = policy
+        .allow_write_with_existing(&rel_path, existing_content, &content)
+        .map_err(|e| e.to_string())?;
 
     if !layer1_allowed.allowed {
         return Ok(WriteVerdict {
@@ -160,6 +209,7 @@ fn write_workspace_file_impl(
         let outcome = call_sidecar_check_write(
             &audit_cfg,
             &root,
+            workspace.resource_dir.as_deref(),
             &rel_path,
             language,
             &before_sha256,
@@ -301,9 +351,54 @@ enum SidecarVerdict {
     Unavailable(String),
 }
 
-fn call_sidecar_check_write(
-    cfg: &crate::policy::AuditSidecarConfig,
+/// Resolve the sidecar executable for both packaged and dev runs.
+///
+/// Packaged builds ship the binary as a Tauri resource (`<resource>/sidecar/…`).
+/// Relative paths in the workspace policy are still supported for development
+/// and custom workspaces. The bundled resource is preferred when present.
+fn resolve_sidecar_executable(
+    cfg: &AuditSidecarConfig,
     root: &Path,
+    resource_dir: Option<&Path>,
+) -> PathBuf {
+    let configured = Path::new(&cfg.executable);
+    if configured.is_absolute() {
+        return configured.to_path_buf();
+    }
+
+    let file_name = configured.file_name();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(resource_dir) = resource_dir {
+        if let Some(name) = file_name {
+            candidates.push(resource_dir.join("sidecar").join(name));
+        }
+        candidates.push(resource_dir.join(configured));
+    }
+    candidates.push(root.join(configured));
+
+    // Under `tauri dev` (or `cargo test`) the release sidecar lives in the
+    // repository even when the user opens a workspace outside this checkout.
+    #[cfg(debug_assertions)]
+    if let Some(project_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        candidates.push(project_root.join(configured));
+    }
+
+    let fallback = if let (Some(resource_dir), Some(name)) = (resource_dir, file_name) {
+        resource_dir.join("sidecar").join(name)
+    } else {
+        root.join(configured)
+    };
+
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .unwrap_or(fallback)
+}
+
+fn call_sidecar_check_write(
+    cfg: &AuditSidecarConfig,
+    root: &Path,
+    resource_dir: Option<&Path>,
     rel_path: &str,
     language: &str,
     before_sha256: &str,
@@ -332,16 +427,7 @@ fn call_sidecar_check_write(
         }
     };
 
-    // Relative executables are resolved against the workspace root, not the
-    // process cwd (which differs under `tauri dev`).
-    let executable = {
-        let p = Path::new(&cfg.executable);
-        if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            root.join(p)
-        }
-    };
+    let executable = resolve_sidecar_executable(cfg, root, resource_dir);
 
     let mut child = match Command::new(&executable)
         .args(&cfg.args)
@@ -551,7 +637,8 @@ fn build_workspace_tree(root: &Path, dir: &Path, depth: usize) -> Vec<FileNode> 
 
 #[tauri::command]
 pub async fn list_workspace_files(state: State<'_, AppState>) -> Result<Vec<FileNode>, String> {
-    let root = state.root.clone();
+    let workspace = state.snapshot_workspace()?;
+    let root = workspace.root;
     Ok(build_workspace_tree(&root, &root, 0))
 }
 
@@ -579,15 +666,6 @@ fn blocked_verdict(layer: &str, rule_id: &str, reason: String) -> WriteVerdict {
         reason: Some(reason),
         warning: None,
     }
-}
-
-/// Clone the policy while holding the lock; all filesystem work and policy
-/// evaluation happen after the guard has been dropped.
-fn snapshot_policy(policy_mutex: &Mutex<Policy>) -> Result<Policy, String> {
-    policy_mutex
-        .lock()
-        .map(|policy| policy.clone())
-        .map_err(|e| e.to_string())
 }
 
 /// Resolve an existing workspace entry, rejecting symlinks, the workspace
@@ -735,7 +813,7 @@ fn deletion_block_reason(
 
 fn create_workspace_folder_impl(
     root: &Path,
-    policy_mutex: &Mutex<Policy>,
+    policy: &Policy,
     rel_path: &str,
 ) -> Result<WriteVerdict, String> {
     if !is_safe_relative_path(rel_path) {
@@ -746,7 +824,6 @@ fn create_workspace_folder_impl(
         ));
     }
 
-    let policy = snapshot_policy(policy_mutex)?;
     let allowed = policy
         .allow_write_with_existing(rel_path, None, "")
         .map_err(|e| e.to_string())?;
@@ -767,7 +844,7 @@ fn create_workspace_folder_impl(
 
 fn rename_workspace_entry_impl(
     root: &Path,
-    policy_mutex: &Mutex<Policy>,
+    policy: &Policy,
     old_path: &str,
     new_path: &str,
 ) -> Result<WriteVerdict, String> {
@@ -792,7 +869,6 @@ fn rename_workspace_entry_impl(
     }
 
     let (source, file_type) = resolve_existing_entry(root, old_path)?;
-    let policy = snapshot_policy(policy_mutex)?;
 
     if policy.is_protected(old_path) || policy.is_protected(new_path) {
         let blocked = if policy.is_protected(old_path) {
@@ -825,7 +901,7 @@ fn rename_workspace_entry_impl(
 
 fn delete_workspace_entry_impl(
     root: &Path,
-    policy_mutex: &Mutex<Policy>,
+    policy: &Policy,
     rel_path: &str,
 ) -> Result<WriteVerdict, String> {
     if !is_safe_relative_path(rel_path) {
@@ -837,7 +913,6 @@ fn delete_workspace_entry_impl(
     }
 
     let (target, file_type) = resolve_existing_entry(root, rel_path)?;
-    let policy = snapshot_policy(policy_mutex)?;
 
     if file_type.is_dir() {
         if policy.is_protected(rel_path) {
@@ -880,8 +955,8 @@ pub async fn create_workspace_folder(
     state: State<'_, AppState>,
     rel_path: String,
 ) -> Result<WriteVerdict, String> {
-    let root = state.root.clone();
-    create_workspace_folder_impl(&root, &state.policy, &rel_path)
+    let workspace = state.snapshot_workspace()?;
+    create_workspace_folder_impl(&workspace.root, &workspace.policy, &rel_path)
 }
 
 #[tauri::command]
@@ -890,8 +965,8 @@ pub async fn rename_workspace_entry(
     old_path: String,
     new_path: String,
 ) -> Result<WriteVerdict, String> {
-    let root = state.root.clone();
-    rename_workspace_entry_impl(&root, &state.policy, &old_path, &new_path)
+    let workspace = state.snapshot_workspace()?;
+    rename_workspace_entry_impl(&workspace.root, &workspace.policy, &old_path, &new_path)
 }
 
 #[tauri::command]
@@ -899,8 +974,8 @@ pub async fn delete_workspace_entry(
     state: State<'_, AppState>,
     rel_path: String,
 ) -> Result<WriteVerdict, String> {
-    let root = state.root.clone();
-    delete_workspace_entry_impl(&root, &state.policy, &rel_path)
+    let workspace = state.snapshot_workspace()?;
+    delete_workspace_entry_impl(&workspace.root, &workspace.policy, &rel_path)
 }
 
 #[cfg(test)]
@@ -960,10 +1035,19 @@ mod tests {
             enabled: true,
         };
 
-        let allow = call_sidecar_check_write(&cfg, root, "src/main.rs", "rust", "", "fn main() {}");
+        let allow =
+            call_sidecar_check_write(&cfg, root, None, "src/main.rs", "rust", "", "fn main() {}");
         assert!(matches!(allow, SidecarVerdict::Allow));
 
-        let block = call_sidecar_check_write(&cfg, root, "src/main.rs", "rust", "", "// ANCHOR_BYPASS");
+        let block = call_sidecar_check_write(
+            &cfg,
+            root,
+            None,
+            "src/main.rs",
+            "rust",
+            "",
+            "// ANCHOR_BYPASS",
+        );
         assert!(matches!(
             block,
             SidecarVerdict::Block { rule_ids, .. } if rule_ids == vec!["AUDIT-001".to_string()]
@@ -972,6 +1056,7 @@ mod tests {
         let approval = call_sidecar_check_write(
             &cfg,
             root,
+            None,
             "src/auth/mod.rs",
             "rust",
             "",
@@ -983,9 +1068,59 @@ mod tests {
         let mut missing_cfg = cfg.clone();
         missing_cfg.executable = "does/not/exist/anchor-audit.exe".into();
         assert!(matches!(
-            call_sidecar_check_write(&missing_cfg, root, "src/main.rs", "rust", "", "fn main() {}"),
+            call_sidecar_check_write(
+                &missing_cfg,
+                root,
+                None,
+                "src/main.rs",
+                "rust",
+                "",
+                "fn main() {}"
+            ),
             SidecarVerdict::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn sidecar_resolution_prefers_bundled_resource_over_workspace() {
+        let ws = TempWorkspace::new("resource-sidecar", ALLOW_DELETE_POLICY);
+        let resource_dir = ws.root.join("resources");
+        let bundled = resource_dir.join("sidecar").join("anchor-audit.exe");
+        let workspace_copy = ws
+            .root
+            .join("sidecar/anchor-audit/target/release/anchor-audit.exe");
+        fs::create_dir_all(bundled.parent().expect("bundled parent")).expect("mkdir bundled");
+        fs::create_dir_all(workspace_copy.parent().expect("workspace parent"))
+            .expect("mkdir workspace sidecar");
+        fs::write(&bundled, b"bundled").expect("write bundled sidecar");
+        fs::write(&workspace_copy, b"workspace").expect("write workspace sidecar");
+
+        let cfg = AuditSidecarConfig {
+            executable: "sidecar/anchor-audit/target/release/anchor-audit.exe".into(),
+            ..AuditSidecarConfig::default()
+        };
+
+        assert_eq!(
+            resolve_sidecar_executable(&cfg, &ws.root, Some(&resource_dir)),
+            bundled
+        );
+
+        fs::remove_file(&bundled).expect("remove bundled sidecar");
+        assert_eq!(
+            resolve_sidecar_executable(&cfg, &ws.root, Some(&resource_dir)),
+            workspace_copy
+        );
+
+        // A custom absolute path is always respected verbatim.
+        let absolute = ws.root.join("custom-sidecar.exe");
+        let custom_cfg = AuditSidecarConfig {
+            executable: absolute.to_string_lossy().into_owned(),
+            ..AuditSidecarConfig::default()
+        };
+        assert_eq!(
+            resolve_sidecar_executable(&custom_cfg, &ws.root, Some(&resource_dir)),
+            absolute
+        );
     }
 
     const ALLOW_DELETE_POLICY: &str = r#"
@@ -1024,8 +1159,16 @@ sidecarEnabled = false
             Self { root }
         }
 
-        fn policy_mutex(&self) -> Mutex<Policy> {
-            Mutex::new(Policy::load_or_default(&self.root.join("anchor.policy.toml")))
+        fn policy(&self) -> Policy {
+            Policy::load_or_default(&self.root.join("anchor.policy.toml"))
+        }
+
+        fn runtime(&self) -> WorkspaceRuntime {
+            WorkspaceRuntime {
+                root: self.root.clone(),
+                policy: self.policy(),
+                resource_dir: None,
+            }
         }
     }
 
@@ -1038,7 +1181,7 @@ sidecarEnabled = false
     #[test]
     fn workspace_lifecycle_respects_layer1_paths_and_protected_files() {
         let ws = TempWorkspace::new("lifecycle", ALLOW_DELETE_POLICY);
-        let policy = ws.policy_mutex();
+        let policy = ws.policy();
 
         let created = create_workspace_folder_impl(&ws.root, &policy, "src").expect("create folder");
         assert!(created.allowed);
@@ -1106,7 +1249,7 @@ sidecarEnabled = false
     #[test]
     fn delete_respects_max_delete_ratio_and_is_not_overridable() {
         let ws = TempWorkspace::new("ratio", STRICT_DELETE_POLICY);
-        let policy = ws.policy_mutex();
+        let policy = ws.policy();
 
         fs::write(ws.root.join("notes.txt"), "one\ntwo\nthree\nfour\n").expect("seed notes");
         let blocked = delete_workspace_entry_impl(&ws.root, &policy, "notes.txt")
@@ -1126,20 +1269,20 @@ sidecarEnabled = false
     #[test]
     fn create_only_write_never_overwrites_existing_files() {
         let ws = TempWorkspace::new("create-only", ALLOW_DELETE_POLICY);
-        let policy = ws.policy_mutex();
+        let workspace = ws.runtime();
 
-        let first = write_workspace_file_impl(&ws.root, &policy, "new.txt", "hello", None, true)
+        let first = write_workspace_file_impl(&workspace, "new.txt", "hello", None, true)
             .expect("create new file");
         assert!(first.allowed);
 
-        let second = write_workspace_file_impl(&ws.root, &policy, "new.txt", "overwrite", None, true);
+        let second = write_workspace_file_impl(&workspace, "new.txt", "overwrite", None, true);
         assert!(second.is_err());
         assert_eq!(
             fs::read_to_string(ws.root.join("new.txt")).expect("read created file"),
             "hello"
         );
 
-        let protected = write_workspace_file_impl(&ws.root, &policy, ".env", "SECRET=1", None, true)
+        let protected = write_workspace_file_impl(&workspace, ".env", "SECRET=1", None, true)
             .expect("policy eval");
         assert!(!protected.allowed);
         assert_eq!(protected.rule_ids, vec!["L1-POLICY".to_string()]);
@@ -1147,34 +1290,64 @@ sidecarEnabled = false
     }
 }
 
+/// Resolve an existing file inside the workspace. Rejects traversal, symlink
+/// escapes, directories, and missing entries before any file bytes are read.
+fn resolve_workspace_file(root: &Path, rel_path: &str) -> Result<PathBuf, String> {
+    if !is_safe_relative_path(rel_path) {
+        return Err("Path traversal attempt blocked".to_string());
+    }
+    let full_path = root.join(rel_path);
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize root: {e}"))?;
+    let canonical_path = full_path
+        .canonicalize()
+        .map_err(|e| format!("File not found: {rel_path} ({e})"))?;
+
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err("Path traversal attempt blocked".to_string());
+    }
+    if !canonical_path.is_file() {
+        return Err(format!("Not a file: {rel_path}"));
+    }
+    Ok(canonical_path)
+}
+
 #[tauri::command]
 pub async fn read_workspace_file(
     rel_path: String,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let root = &state.root;
-    let full_path = root.join(&rel_path);
-
-    // Security: ensure the resolved path is within the workspace root
-    let canonical_root = root.canonicalize()
-        .map_err(|e| format!("Failed to canonicalize root: {}", e))?;
-    let canonical_path = full_path.canonicalize()
-        .map_err(|e| format!("Failed to canonicalize path: {}", e))?;
-
-    if !canonical_path.starts_with(&canonical_root) {
-        return Err("Path traversal attempt blocked".to_string());
+    let workspace = state.snapshot_workspace()?;
+    let canonical_path = resolve_workspace_file(&workspace.root, &rel_path)?;
+    let bytes = fs::read(&canonical_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    if bytes.len() as u64 > MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "File is too large to open in the editor (limit {} MB): {rel_path}",
+            MAX_PREVIEW_BYTES / (1024 * 1024)
+        ));
     }
+    String::from_utf8(bytes).map_err(|_| format!("File is not UTF-8 text: {rel_path}"))
+}
 
-    if !canonical_path.exists() {
-        return Err(format!("File not found: {}", rel_path));
+/// Raw bytes for media/binary previews (images, audio, video, PDF, etc.).
+#[tauri::command]
+pub async fn read_workspace_file_bytes(
+    rel_path: String,
+    state: State<'_, AppState>,
+) -> Result<tauri::ipc::Response, String> {
+    let workspace = state.snapshot_workspace()?;
+    let canonical_path = resolve_workspace_file(&workspace.root, &rel_path)?;
+    let metadata = fs::metadata(&canonical_path)
+        .map_err(|e| format!("Failed to inspect file: {e}"))?;
+    if metadata.len() > MAX_PREVIEW_BYTES {
+        return Err(format!(
+            "File is too large to preview (limit {} MB): {rel_path}",
+            MAX_PREVIEW_BYTES / (1024 * 1024)
+        ));
     }
-
-    if !canonical_path.is_file() {
-        return Err(format!("Not a file: {}", rel_path));
-    }
-
-    std::fs::read_to_string(&canonical_path)
-        .map_err(|e| format!("Failed to read file: {}", e))
+    let bytes = fs::read(&canonical_path).map_err(|e| format!("Failed to read file: {e}"))?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 #[tauri::command]

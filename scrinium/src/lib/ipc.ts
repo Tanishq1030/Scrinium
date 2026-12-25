@@ -51,10 +51,20 @@ export interface WorkspaceFileNode {
   expanded?: boolean;
 }
 
+export interface WorkspaceInfo {
+  /** Absolute folder path for native workspaces; a display path in mock mode. */
+  root: string;
+  name: string;
+  policyPath: string | null;
+}
+
 export interface ScriniumIpc {
   readonly transport: "tauri" | "mock";
+  getWorkspaceInfo(): Promise<WorkspaceInfo>;
+  openWorkspace(path: string): Promise<WorkspaceInfo>;
   listWorkspaceFiles(): Promise<WorkspaceFileNode[]>;
   readWorkspaceFile(path: string): Promise<string>;
+  readWorkspaceFileBytes(path: string): Promise<Uint8Array>;
   writeWorkspaceFile(path: string, content: string, opts?: WriteWorkspaceOptions): Promise<WriteVerdict>;
   createWorkspaceFolder(path: string): Promise<WriteVerdict>;
   renameWorkspaceEntry(oldPath: string, newPath: string): Promise<WriteVerdict>;
@@ -96,8 +106,24 @@ const mockFiles = new Map<string, string>([
     ].join("\n"),
   ],
   ["README.md", "# README.md\n\nBrowser mock workspace.\n"],
+  [
+    "src/assets/logo.svg",
+    '<svg xmlns="http://www.w3.org/2000/svg" width="240" height="120" viewBox="0 0 240 120">\n  <rect width="240" height="120" rx="14" fill="#202021"/>\n  <circle cx="58" cy="60" r="28" fill="#d9534a"/>\n  <text x="100" y="68" fill="#dcdcdc" font-family="sans-serif" font-size="24">Scrinium</text>\n</svg>\n',
+  ],
 ]);
-const mockFolders = new Set<string>(["src", "src/lib"]);
+const mockFolders = new Set<string>(["src", "src/lib", "src/assets"]);
+
+let mockWorkspace: WorkspaceInfo = {
+  root: "scrinium-mock-workspace",
+  name: "scrinium-mock-workspace",
+  policyPath: "scrinium-mock-workspace/anchor.policy.toml",
+};
+
+function workspaceNameFromPath(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed ?? "workspace";
+}
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
@@ -274,6 +300,24 @@ function normalizeWriteVerdict(
 const mockIpc: ScriniumIpc = {
   transport: "mock",
 
+  async getWorkspaceInfo(): Promise<WorkspaceInfo> {
+    return { ...mockWorkspace };
+  },
+
+  async openWorkspace(path: string): Promise<WorkspaceInfo> {
+    const trimmed = path.trim().replace(/[\\/]+$/, "");
+    if (!trimmed) {
+      throw new Error("Workspace path is empty");
+    }
+    const name = workspaceNameFromPath(trimmed);
+    mockWorkspace = {
+      root: trimmed,
+      name,
+      policyPath: `${trimmed}/anchor.policy.toml`,
+    };
+    return { ...mockWorkspace };
+  },
+
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return buildMockTree();
   },
@@ -284,6 +328,15 @@ const mockIpc: ScriniumIpc = {
       return mockFiles.get(key)!;
     }
     return `# ${key}\n# Browser mock buffer — wire Tauri invoke() here later.\n`;
+  },
+
+  async readWorkspaceFileBytes(path: string): Promise<Uint8Array> {
+    const key = normalizePath(path);
+    const text = mockFiles.get(key);
+    if (text === undefined) {
+      throw new Error(`File not available in browser mock workspace: ${key}`);
+    }
+    return new TextEncoder().encode(text);
   },
 
   async writeWorkspaceFile(
@@ -509,6 +562,14 @@ const mockIpc: ScriniumIpc = {
 const tauriIpc: ScriniumIpc = {
   transport: "tauri",
 
+  async getWorkspaceInfo(): Promise<WorkspaceInfo> {
+    return tauriInvoke<WorkspaceInfo>("get_workspace_info");
+  },
+
+  async openWorkspace(path: string): Promise<WorkspaceInfo> {
+    return tauriInvoke<WorkspaceInfo>("open_workspace", { path });
+  },
+
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return tauriInvoke<WorkspaceFileNode[]>("list_workspace_files");
   },
@@ -518,6 +579,21 @@ const tauriIpc: ScriniumIpc = {
     return tauriInvoke<string>("read_workspace_file", {
       relPath: normalized,
     });
+  },
+
+  async readWorkspaceFileBytes(path: string): Promise<Uint8Array> {
+    const normalized = normalizePath(path);
+    const raw = await tauriInvoke<ArrayBuffer | Uint8Array | number[]>(
+      "read_workspace_file_bytes",
+      { relPath: normalized }
+    );
+    if (raw instanceof ArrayBuffer) {
+      return new Uint8Array(raw);
+    }
+    if (ArrayBuffer.isView(raw)) {
+      return new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+    }
+    return new Uint8Array(raw);
   },
 
   async writeWorkspaceFile(path: string, content: string, opts?: WriteWorkspaceOptions): Promise<WriteVerdict> {
