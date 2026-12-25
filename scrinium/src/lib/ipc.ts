@@ -58,11 +58,38 @@ export interface WorkspaceInfo {
   policyPath: string | null;
 }
 
+export interface SearchMatch {
+  /** 1-based line number. */
+  line: number;
+  /** 1-based column within the line. */
+  column: number;
+  /** Trimmed preview of the matched line. */
+  preview: string;
+}
+
+export interface SearchFileResult {
+  path: string;
+  matches: SearchMatch[];
+}
+
+export interface SearchResponse {
+  results: SearchFileResult[];
+  truncated: boolean;
+}
+
+export interface SearchWorkspaceOptions {
+  caseSensitive?: boolean;
+}
+
 export interface ScriniumIpc {
   readonly transport: "tauri" | "mock";
   getWorkspaceInfo(): Promise<WorkspaceInfo>;
   openWorkspace(path: string): Promise<WorkspaceInfo>;
   listWorkspaceFiles(): Promise<WorkspaceFileNode[]>;
+  searchWorkspaceFiles(
+    query: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<SearchResponse>;
   readWorkspaceFile(path: string): Promise<string>;
   readWorkspaceFileBytes(path: string): Promise<Uint8Array>;
   writeWorkspaceFile(path: string, content: string, opts?: WriteWorkspaceOptions): Promise<WriteVerdict>;
@@ -127,6 +154,43 @@ function workspaceNameFromPath(path: string): string {
 
 function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
+}
+
+function searchMockFiles(query: string, opts?: SearchWorkspaceOptions): SearchResponse {
+  if (!query) return { results: [], truncated: false };
+  const caseSensitive = opts?.caseSensitive ?? false;
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const results: SearchFileResult[] = [];
+  let total = 0;
+  let truncated = false;
+
+  const entries = [...mockFiles.entries()].sort(([a], [b]) => a.localeCompare(b));
+  for (const [filePath, content] of entries) {
+    if (content.includes("\0")) continue;
+    const matches: SearchMatch[] = [];
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const haystack = caseSensitive ? line : line.toLowerCase();
+      const index = haystack.indexOf(needle);
+      if (index === -1) continue;
+      const chars = Array.from(line.trim());
+      const preview = chars.length > 240 ? `${chars.slice(0, 240).join("")}…` : chars.join("");
+      matches.push({
+        line: i + 1,
+        column: haystack.slice(0, index).length + 1,
+        preview,
+      });
+      total++;
+      if (total >= 200) {
+        truncated = true;
+        break;
+      }
+    }
+    if (matches.length > 0) results.push({ path: filePath, matches });
+    if (truncated) break;
+  }
+  return { results, truncated };
 }
 
 function isSafeMockPath(normalized: string): boolean {
@@ -320,6 +384,13 @@ const mockIpc: ScriniumIpc = {
 
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return buildMockTree();
+  },
+
+  async searchWorkspaceFiles(
+    query: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<SearchResponse> {
+    return searchMockFiles(query, opts);
   },
 
   async readWorkspaceFile(path: string): Promise<string> {
@@ -572,6 +643,16 @@ const tauriIpc: ScriniumIpc = {
 
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return tauriInvoke<WorkspaceFileNode[]>("list_workspace_files");
+  },
+
+  async searchWorkspaceFiles(
+    query: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<SearchResponse> {
+    return tauriInvoke<SearchResponse>("search_workspace_files", {
+      query,
+      caseSensitive: opts?.caseSensitive ?? false,
+    });
   },
 
   async readWorkspaceFile(path: string): Promise<string> {

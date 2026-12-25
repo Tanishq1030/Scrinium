@@ -572,6 +572,35 @@ pub struct FileNode {
 
 const IGNORED_DIRS: &[&str] = &["node_modules", "target", ".git", "dist"];
 const MAX_TREE_DEPTH: usize = 6;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SEARCH_MATCHES: usize = 200;
+const MAX_SEARCH_PREVIEW_CHARS: usize = 240;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchMatch {
+    /// 1-based line number in the matched file.
+    pub line: usize,
+    /// 1-based column within the line, measured in UTF-16 code units so it
+    /// lines up with Monaco's cursor positions.
+    pub column: usize,
+    /// Trimmed line preview, truncated for display in the sidebar.
+    pub preview: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchFileResult {
+    pub path: String,
+    pub matches: Vec<SearchMatch>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub results: Vec<SearchFileResult>,
+    pub truncated: bool,
+}
 
 fn build_workspace_tree(root: &Path, dir: &Path, depth: usize) -> Vec<FileNode> {
     let mut entries: Vec<_> = match fs::read_dir(dir) {
@@ -640,6 +669,181 @@ pub async fn list_workspace_files(state: State<'_, AppState>) -> Result<Vec<File
     let workspace = state.snapshot_workspace()?;
     let root = workspace.root;
     Ok(build_workspace_tree(&root, &root, 0))
+}
+
+/* ------------------------------------------------------------------ */
+/* Content search                                                     */
+/* ------------------------------------------------------------------ */
+
+fn preview_line(line: &str) -> String {
+    let trimmed = line.trim();
+    let mut chars = trimmed.chars();
+    let preview: String = chars.by_ref().take(MAX_SEARCH_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_workspace_dir(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    needle: &str,
+    case_sensitive: bool,
+    results: &mut Vec<SearchFileResult>,
+    total: &mut usize,
+    truncated: &mut bool,
+) {
+    if *truncated {
+        return;
+    }
+    let mut entries: Vec<_> = match fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(|entry| entry.ok()).collect(),
+        Err(_) => return,
+    };
+    entries.sort_by(|a, b| {
+        a.file_name()
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.file_name().to_string_lossy().to_lowercase())
+    });
+
+    for entry in entries {
+        if *truncated {
+            return;
+        }
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        // Never follow symlinks while searching, matching the Explorer tree.
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if file_type.is_dir() {
+            if depth >= MAX_TREE_DEPTH
+                || IGNORED_DIRS.contains(&name.as_str())
+                || name.starts_with('.')
+            {
+                continue;
+            }
+            search_workspace_dir(
+                root,
+                &path,
+                depth + 1,
+                needle,
+                case_sensitive,
+                results,
+                total,
+                truncated,
+            );
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        // Text search is limited to UTF-8 files (same rule as the editor).
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if text.contains('\0') {
+            continue;
+        }
+        let relative = match path.strip_prefix(root) {
+            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+
+        let mut matches = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let haystack;
+            let haystack_ref: &str;
+            if case_sensitive {
+                haystack_ref = line;
+            } else {
+                haystack = line.to_lowercase();
+                haystack_ref = &haystack;
+            }
+            let Some(byte_index) = haystack_ref.find(needle) else {
+                continue;
+            };
+            let column = haystack_ref[..byte_index].encode_utf16().count() + 1;
+            matches.push(SearchMatch {
+                line: index + 1,
+                column,
+                preview: preview_line(line),
+            });
+            *total += 1;
+            if *total >= MAX_SEARCH_MATCHES {
+                *truncated = true;
+                break;
+            }
+        }
+        if !matches.is_empty() {
+            results.push(SearchFileResult {
+                path: relative,
+                matches,
+            });
+        }
+    }
+}
+
+fn search_workspace_files_impl(
+    root: &Path,
+    query: &str,
+    case_sensitive: bool,
+) -> SearchResponse {
+    if query.is_empty() {
+        return SearchResponse::default();
+    }
+    let needle = if case_sensitive {
+        query.to_string()
+    } else {
+        query.to_lowercase()
+    };
+    let mut response = SearchResponse::default();
+    let mut total = 0usize;
+    search_workspace_dir(
+        root,
+        root,
+        0,
+        &needle,
+        case_sensitive,
+        &mut response.results,
+        &mut total,
+        &mut response.truncated,
+    );
+    response
+}
+
+#[tauri::command]
+pub async fn search_workspace_files(
+    state: State<'_, AppState>,
+    query: String,
+    case_sensitive: Option<bool>,
+) -> Result<SearchResponse, String> {
+    // Only snapshot the workspace root; all filesystem IO happens after the
+    // short state lock is released.
+    let workspace = state.snapshot_workspace()?;
+    Ok(search_workspace_files_impl(
+        &workspace.root,
+        &query,
+        case_sensitive.unwrap_or(false),
+    ))
 }
 
 /* ------------------------------------------------------------------ */
@@ -1287,6 +1491,111 @@ sidecarEnabled = false
         assert!(!protected.allowed);
         assert_eq!(protected.rule_ids, vec!["L1-POLICY".to_string()]);
         assert!(!ws.root.join(".env").exists());
+    }
+
+    #[test]
+    fn search_workspace_files_matches_text_and_skips_ignored_or_binary_files() {
+        let ws = TempWorkspace::new("search", ALLOW_DELETE_POLICY);
+        fs::create_dir_all(ws.root.join("src/nested")).expect("create src tree");
+        fs::write(
+            ws.root.join("src/main.rs"),
+            "fn main() {\n    let Needle = 1;\n    println!(\"needle\");\n}\n",
+        )
+        .expect("write main.rs");
+        fs::write(
+            ws.root.join("src/nested/notes.md"),
+            "nothing here\nsecond Needle line\n",
+        )
+        .expect("write notes.md");
+
+        // Ignored directories, hidden directories, binary data, NUL-bearing
+        // text, and oversized files must never appear in search results.
+        fs::create_dir_all(ws.root.join("node_modules/pkg")).expect("create node_modules");
+        fs::write(ws.root.join("node_modules/pkg/index.js"), "needle\n").expect("write ignored");
+        fs::create_dir_all(ws.root.join(".hidden")).expect("create hidden dir");
+        fs::write(ws.root.join(".hidden/secret.txt"), "needle\n").expect("write hidden");
+        fs::write(ws.root.join("binary.dat"), [0xff, 0xfe, b'n', b'e', b'e', b'd', b'l', b'e'])
+            .expect("write binary");
+        fs::write(ws.root.join("blob.txt"), b"needle\0hidden").expect("write nul text");
+        fs::write(
+            ws.root.join("big.txt"),
+            "needle\n".repeat((MAX_SEARCH_FILE_BYTES as usize / 7) + 2),
+        )
+        .expect("write oversized file");
+
+        assert!(search_workspace_files_impl(&ws.root, "", false)
+            .results
+            .is_empty());
+
+        let insensitive = search_workspace_files_impl(&ws.root, "needle", false);
+        assert!(!insensitive.truncated);
+        assert_eq!(
+            insensitive
+                .results
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/main.rs", "src/nested/notes.md"]
+        );
+        let main_matches = &insensitive.results[0].matches;
+        assert_eq!(main_matches.len(), 2);
+        assert_eq!(
+            (main_matches[0].line, main_matches[0].column, main_matches[0].preview.as_str()),
+            (2, 9, "let Needle = 1;")
+        );
+        assert_eq!(
+            (main_matches[1].line, main_matches[1].column, main_matches[1].preview.as_str()),
+            (3, 15, "println!(\"needle\");")
+        );
+        let note_matches = &insensitive.results[1].matches;
+        assert_eq!(note_matches.len(), 1);
+        assert_eq!(
+            (note_matches[0].line, note_matches[0].column, note_matches[0].preview.as_str()),
+            (2, 8, "second Needle line")
+        );
+
+        let sensitive = search_workspace_files_impl(&ws.root, "Needle", true);
+        assert_eq!(sensitive.results.len(), 2);
+        assert_eq!(sensitive.results[0].matches.len(), 1);
+        assert_eq!(sensitive.results[0].matches[0].line, 2);
+        assert_eq!(sensitive.results[1].matches.len(), 1);
+        assert_eq!(sensitive.results[1].matches[0].line, 2);
+
+        assert!(search_workspace_files_impl(&ws.root, "NEEDLE", true)
+            .results
+            .is_empty());
+    }
+
+    #[test]
+    fn search_columns_use_utf16_code_units_for_monaco_positions() {
+        let ws = TempWorkspace::new("search-utf16", ALLOW_DELETE_POLICY);
+        fs::write(ws.root.join("emoji.txt"), "😀 Needle\né Needle\n")
+            .expect("write emoji file");
+
+        let response = search_workspace_files_impl(&ws.root, "Needle", true);
+        assert_eq!(response.results.len(), 1);
+        let matches = &response.results[0].matches;
+        assert_eq!(matches.len(), 2);
+        // "😀" is two UTF-16 code units plus a space, "é" is one plus a space.
+        assert_eq!(matches[0].column, 4);
+        assert_eq!(matches[1].column, 3);
+    }
+
+    #[test]
+    fn search_workspace_files_caps_results_and_marks_truncated() {
+        let ws = TempWorkspace::new("search-cap", ALLOW_DELETE_POLICY);
+        let content = "needle\n".repeat(MAX_SEARCH_MATCHES + 25);
+        fs::write(ws.root.join("many.txt"), content).expect("write many matches");
+
+        let response = search_workspace_files_impl(&ws.root, "needle", false);
+        assert!(response.truncated);
+        assert_eq!(response.results.len(), 1);
+        assert_eq!(response.results[0].matches.len(), MAX_SEARCH_MATCHES);
+        assert_eq!(response.results[0].matches[0].line, 1);
+        assert_eq!(
+            response.results[0].matches[MAX_SEARCH_MATCHES - 1].line,
+            MAX_SEARCH_MATCHES
+        );
     }
 }
 

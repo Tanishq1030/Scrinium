@@ -13,6 +13,7 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
   - Known binaries and unknown non-UTF-8 files open as a read-only hex dump (first 256 bytes).
   - Preview bytes are read via `read_workspace_file_bytes`; in-memory previews are capped at 256 MB.
 - **Yggdrasil workspace explorer** — host-provided tree with filtering, refresh, new file/folder, rename, delete, and context menus. All mutations go through the Rust workspace commands.
+- **Workspace content search** — press `Ctrl+Shift+F` (or click the Search activity bar) to search text files. Results are grouped by file with line:column locations and previews; clicking a match opens the file, flips SVG tabs from preview to source when needed, and reveals the exact location in Monaco. Toggle **Aa** for Match Case, and use `Ctrl+F` for Monaco's built-in in-editor find widget. Search skips ignored/hidden directories (`node_modules`, `target`, `.git`, `dist`), symlinks, non-UTF-8 or binary files, and files over 2 MB, and caps results at 200 matching lines.
 - **Governance built in**
   - **Layer-1 (Rust hard guards, never overridable):** protected path patterns (`.env`, keys, certificates), `max_delete_ratio`, path traversal/symlink containment, and create-only protection.
   - **Layer-2 (`anchor-audit` sidecar):** JSON-RPC checks for blocks (`AUDIT-001` / `ANCHOR_BYPASS`) and `require_approval` verdicts. Approval is scoped to `(relPath, contentSha256, ruleIds)`; stale SHA-256 values and partial rule acknowledgements are rejected.
@@ -69,7 +70,7 @@ The selected workspace is stored as canonical absolute path (without Windows `\\
 - macOS: `~/Library/Application Support/com.scrinium.app/settings.json`
 - Linux: `~/.config/com.scrinium.app/settings.json`
 
-On launch, a persisted folder that no longer exists is ignored and the default workspace is used. Switching workspaces resets open tabs, dirty buffers, diagnostics, pending approvals, and audit logs before loading the new tree.
+On launch, a persisted folder that no longer exists is ignored and the default workspace is used. Switching workspaces resets open tabs, dirty buffers, diagnostics, pending approvals, search state, and audit logs before loading the new tree.
 
 ## Project layout
 

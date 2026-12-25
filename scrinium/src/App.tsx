@@ -12,6 +12,7 @@ import YggdrasilExplorer, {
 } from "./components/YggdrasilExplorer";
 import {
   scriniumIpc,
+  type SearchResponse,
   type WorkspaceInfo,
   type WriteVerdict,
   type WriteApproval,
@@ -311,9 +312,16 @@ export default function App() {
   const [commandPaletteQuery, setCommandPaletteQuery] = useState("");
   const [quickOpenOpen, setQuickOpenOpen] = useState(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState("");
-  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState("");
-  const [replaceQuery, setReplaceQuery] = useState("");
+  const [findRequest, setFindRequest] = useState(0);
+  const [fileSearchQuery, setFileSearchQuery] = useState("");
+  const [fileSearchCaseSensitive, setFileSearchCaseSensitive] = useState(false);
+  const [fileSearchResponse, setFileSearchResponse] = useState<SearchResponse | null>(
+    null
+  );
+  const [fileSearchLoading, setFileSearchLoading] = useState(false);
+  const [fileSearchError, setFileSearchError] = useState<string | null>(null);
+  const searchRequestRef = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Workspace state
   const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
@@ -346,6 +354,17 @@ export default function App() {
 
   // Editor state
   const editorRef = useRef<any>(null);
+  const lastFindRequestRef = useRef(0);
+  const [pendingReveal, setPendingReveal] = useState<{
+    path: string;
+    line: number;
+    column: number;
+  } | null>(null);
+  const pendingRevealRef = useRef<{
+    path: string;
+    line: number;
+    column: number;
+  } | null>(null);
   const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
   const [selectionRange, setSelectionRange] = useState<{
     startLine: number;
@@ -382,6 +401,70 @@ export default function App() {
     [tabs]
   );
   const isDirty = activeTab ? activeTab.dirty : false;
+  const fileSearchMatchCount = useMemo(
+    () =>
+      fileSearchResponse?.results.reduce(
+        (sum, file) => sum + file.matches.length,
+        0
+      ) ?? 0,
+    [fileSearchResponse]
+  );
+
+  const openWorkspaceSearch = useCallback(() => {
+    setSidebarCollapsed(false);
+    setActivityTab("search");
+  }, []);
+
+  const queueReveal = useCallback(
+    (
+      target: { path: string; line: number; column: number } | null
+    ) => {
+      pendingRevealRef.current = target;
+      setPendingReveal(target);
+    },
+    []
+  );
+
+  const openEditorFind = useCallback(() => {
+    const editor = editorRef.current;
+    if (
+      !editor ||
+      activeTab?.kind !== "text" ||
+      activeTab.viewMode !== "source"
+    ) {
+      return;
+    }
+    editor.focus();
+    const action = editor.getAction("actions.find");
+    if (action) {
+      void action.run();
+    } else {
+      editor.trigger("keyboard", "actions.find", null);
+    }
+  }, [activeTab]);
+
+  const applyPendingReveal = useCallback((editor: any) => {
+    const reveal = pendingRevealRef.current;
+    if (!reveal || !editor) return;
+    const model = editor.getModel();
+    if (!model) return;
+    const clean = (value: string) =>
+      normalizeRelPath(value).replace(/^\/+/, "");
+    const modelPath = clean(model.uri?.path ?? "");
+    if (modelPath !== clean(reveal.path)) return;
+    const line = Math.max(1, Math.min(reveal.line, model.getLineCount()));
+    const column = Math.max(
+      1,
+      Math.min(reveal.column, model.getLineMaxColumn(line))
+    );
+    editor.setPosition({ lineNumber: line, column });
+    editor.revealLineInCenter(line);
+    editor.focus();
+    if (pendingRevealRef.current === reveal) {
+      pendingRevealRef.current = null;
+    }
+    setPendingReveal((current) => (current === reveal ? null : current));
+  }, []);
 
   /* ------------------------------------------------------------------ */
   /* Helpers                                                            */
@@ -446,12 +529,28 @@ export default function App() {
   }, []);
 
   const openFile = useCallback(
-    async (relPath: string) => {
+    async (relPath: string, reveal?: { line: number; column: number }) => {
       const trimmed = normalizeRelPath(relPath);
       if (!trimmed) return;
+      const revealTarget = reveal
+        ? { path: trimmed, line: reveal.line, column: reveal.column }
+        : null;
 
       const existing = tabs.find((t) => t.path === trimmed);
       if (existing) {
+        if (
+          revealTarget &&
+          existing.kind === "text" &&
+          existing.viewMode === "preview"
+        ) {
+          // Search results target source positions, so flip SVG tabs to source.
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === existing.id ? { ...t, viewMode: "source" } : t
+            )
+          );
+        }
+        queueReveal(revealTarget);
         setActiveTabId(existing.id);
         return;
       }
@@ -472,6 +571,7 @@ export default function App() {
         setTabs((prev) =>
           prev.some((t) => t.path === trimmed) ? prev : [...prev, previewTab]
         );
+        queueReveal(null);
         setActiveTabId(previewTab.id);
         return;
       }
@@ -486,12 +586,14 @@ export default function App() {
           content,
           savedContent: content,
           ...meta,
+          viewMode: revealTarget ? "source" : meta.viewMode,
           dirty: false,
           pinned: false,
         };
         setTabs((prev) =>
           prev.some((t) => t.path === trimmed) ? prev : [...prev, newTab]
         );
+        queueReveal(revealTarget);
         setActiveTabId(newTab.id);
       } catch {
         // Unknown extensions may still be binary (not valid UTF-8). Open a
@@ -500,11 +602,67 @@ export default function App() {
         setTabs((prev) =>
           prev.some((t) => t.path === trimmed) ? prev : [...prev, fallbackTab]
         );
+        queueReveal(null);
         setActiveTabId(fallbackTab.id);
       }
     },
-    [tabs]
+    [tabs, queueReveal]
   );
+
+  // Workspace content search, debounced so typing does not spawn a filesystem
+  // walk per keystroke. Only the latest request id may update the results.
+  useEffect(() => {
+    const requestId = ++searchRequestRef.current;
+    if (activityTab !== "search" || fileSearchQuery.length === 0) return;
+    const timer = window.setTimeout(async () => {
+      setFileSearchLoading(true);
+      setFileSearchError(null);
+      try {
+        const response = await scriniumIpc.searchWorkspaceFiles(
+          fileSearchQuery,
+          { caseSensitive: fileSearchCaseSensitive }
+        );
+        if (requestId !== searchRequestRef.current) return;
+        setFileSearchResponse(response);
+      } catch (err) {
+        if (requestId !== searchRequestRef.current) return;
+        setFileSearchResponse(null);
+        setFileSearchError(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (requestId === searchRequestRef.current) {
+          setFileSearchLoading(false);
+        }
+      }
+    }, 180);
+    return () => window.clearTimeout(timer);
+  }, [
+    activityTab,
+    fileSearchQuery,
+    fileSearchCaseSensitive,
+    workspaceInfo?.root,
+  ]);
+
+  useEffect(() => {
+    if (activityTab === "search" && !sidebarCollapsed) {
+      searchInputRef.current?.focus();
+    }
+  }, [activityTab, sidebarCollapsed]);
+
+  // Apply a pending search-result jump once Monaco has switched models or
+  // mounted (for example when an SVG tab flips from preview to source).
+  useEffect(() => {
+    if (!pendingReveal) return;
+    const editor = editorRef.current;
+    if (editor) applyPendingReveal(editor);
+  }, [pendingReveal, activeTab?.id, activeTab?.viewMode, applyPendingReveal]);
+
+  // Command palette "Find in File" bumps a request counter; the guard keeps
+  // later tab changes from re-running the find action.
+  useEffect(() => {
+    if (findRequest === lastFindRequestRef.current) return;
+    lastFindRequestRef.current = findRequest;
+    openEditorFind();
+  }, [findRequest, openEditorFind]);
 
   const closeTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
@@ -714,9 +872,13 @@ export default function App() {
     setLastVerdict(null);
     setContextMenu(null);
     setExplorerFilter("");
-    setFindReplaceOpen(false);
-    setFindQuery("");
-    setReplaceQuery("");
+    setFileSearchQuery("");
+    setFileSearchCaseSensitive(false);
+    setFileSearchResponse(null);
+    setFileSearchLoading(false);
+    setFileSearchError(null);
+    setPendingReveal(null);
+    pendingRevealRef.current = null;
     setQuickOpenOpen(false);
     setQuickOpenQuery("");
     setCommandPaletteOpen(false);
@@ -1186,10 +1348,20 @@ export default function App() {
         void saveFile(false);
         return;
       }
-      // Find
+      // Workspace search
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey &&
+        e.key.toLowerCase() === "f"
+      ) {
+        e.preventDefault();
+        openWorkspaceSearch();
+        return;
+      }
+      // Find in current file (Monaco's built-in find widget)
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
-        setFindReplaceOpen(!findReplaceOpen);
+        openEditorFind();
         return;
       }
       // Toggle sidebar
@@ -1201,7 +1373,6 @@ export default function App() {
       if (e.key === "Escape") {
         setCommandPaletteOpen(false);
         setQuickOpenOpen(false);
-        setFindReplaceOpen(false);
         setContextMenu(null);
       }
     };
@@ -1213,7 +1384,8 @@ export default function App() {
     openWorkspacePrompt,
     commandPaletteOpen,
     quickOpenOpen,
-    findReplaceOpen,
+    openWorkspaceSearch,
+    openEditorFind,
     saveFile,
     beginNewFile,
     beginSaveAs,
@@ -1432,28 +1604,118 @@ export default function App() {
 
         {activityTab === "search" && (
           <div style={styles.sidebarBody}>
-            <input
-              value={commandPaletteQuery}
-              onChange={(e) => setCommandPaletteQuery(e.target.value)}
-              placeholder="Search in files..."
-              style={styles.searchInput}
-            />
-            <div style={styles.searchResults}>
-              {flattenFiles(fileTree)
-                .filter((f) =>
-                  f.name.toLowerCase().includes(commandPaletteQuery.toLowerCase())
-                )
-                .map((file) => (
-                  <button
-                    key={file.path}
-                    type="button"
-                    onClick={() => void openFile(file.path)}
-                    style={styles.searchResultItem}
-                  >
-                    {file.path}
-                  </button>
-                ))}
+            <div style={styles.searchBar}>
+              <input
+                ref={searchInputRef}
+                className="scrinium-search-input"
+                value={fileSearchQuery}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setFileSearchQuery(value);
+                  if (value.length === 0) {
+                    searchRequestRef.current += 1;
+                    setFileSearchResponse(null);
+                    setFileSearchError(null);
+                    setFileSearchLoading(false);
+                  } else {
+                    setFileSearchLoading(true);
+                  }
+                }}
+                placeholder="Search in files..."
+                aria-label="Search in files"
+                style={styles.searchInput}
+              />
+              <button
+                type="button"
+                className="scrinium-search-case"
+                onClick={() => {
+                  setFileSearchCaseSensitive((value) => !value);
+                  if (fileSearchQuery.length > 0) setFileSearchLoading(true);
+                }}
+                style={{
+                  ...styles.searchToggle,
+                  ...(fileSearchCaseSensitive ? styles.searchToggleActive : {}),
+                }}
+                title="Match Case"
+                aria-label="Match Case"
+                aria-pressed={fileSearchCaseSensitive}
+              >
+                Aa
+              </button>
             </div>
+            <div
+              className="scrinium-search-summary"
+              style={styles.searchSummary}
+              role="status"
+            >
+              {fileSearchLoading
+                ? "Searching…"
+                : fileSearchError
+                  ? "Search failed"
+                  : fileSearchResponse
+                    ? fileSearchResponse.results.length === 0
+                      ? "No matches"
+                      : `${fileSearchMatchCount} match${
+                          fileSearchMatchCount === 1 ? "" : "es"
+                        } in ${fileSearchResponse.results.length} file${
+                          fileSearchResponse.results.length === 1 ? "" : "s"
+                        }`
+                    : "Search across text files in this workspace."}
+            </div>
+            {fileSearchError && (
+              <div className="scrinium-search-error" style={styles.searchError}>
+                {fileSearchError}
+              </div>
+            )}
+            {fileSearchResponse &&
+              fileSearchResponse.results.length > 0 && (
+                <div className="scrinium-search-results" style={styles.searchResults}>
+                  {fileSearchResponse.results.map((file) => (
+                    <div key={file.path} style={styles.searchFileGroup}>
+                      <button
+                        type="button"
+                        className="scrinium-search-file"
+                        onClick={() => void openFile(file.path)}
+                        style={styles.searchFileHeader}
+                        title={file.path}
+                      >
+                        <span style={styles.searchFilePath}>{file.path}</span>
+                        <span style={styles.searchFileCount}>
+                          {file.matches.length}
+                        </span>
+                      </button>
+                      {file.matches.map((match, index) => (
+                        <button
+                          key={`${file.path}:${match.line}:${match.column}:${index}`}
+                          type="button"
+                          className="scrinium-search-match"
+                          onClick={() =>
+                            void openFile(file.path, {
+                              line: match.line,
+                              column: match.column,
+                            })
+                          }
+                          style={styles.searchMatchItem}
+                          title={`${file.path}:${match.line}:${match.column} — ${match.preview}`}
+                        >
+                          <span style={styles.searchMatchLocation}>
+                            {match.line}:{match.column}
+                          </span>
+                          <span style={styles.searchMatchPreview}>
+                            {match.preview}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  ))}
+                </div>
+              )}
+            {fileSearchResponse?.truncated && (
+              <div className="scrinium-search-footer" style={styles.searchFooter}>
+                Showing the first 200 matches. Refine your search to narrow
+                results.
+              </div>
+            )}
           </div>
         )}
 
@@ -1796,7 +2058,9 @@ export default function App() {
                       setCursorPos({ line: pos.lineNumber, column: pos.column });
                     }
                     setSelectionRange(null);
+                    applyPendingReveal(editor);
                   });
+                  applyPendingReveal(editor);
                 }}
                 options={{
                   fontSize: 13,
@@ -1854,45 +2118,6 @@ export default function App() {
             </div>
           )}
         </main>
-
-        {/* Find/Replace Overlay */}
-        {findReplaceOpen && (
-          <div style={styles.findReplaceOverlay}>
-            <div style={styles.findReplacePanel}>
-              <div style={styles.findReplaceRow}>
-                <input
-                  value={findQuery}
-                  onChange={(e) => setFindQuery(e.target.value)}
-                  placeholder="Find"
-                  style={styles.findInput}
-                />
-                <button
-                  type="button"
-                  onClick={() => setFindReplaceOpen(false)}
-                  style={styles.closeBtn}
-                >
-                  ✕
-                </button>
-              </div>
-              <div style={styles.findReplaceRow}>
-                <input
-                  value={replaceQuery}
-                  onChange={(e) => setReplaceQuery(e.target.value)}
-                  placeholder="Replace"
-                  style={styles.findInput}
-                />
-              </div>
-              <div style={styles.findReplaceActions}>
-                <button type="button" style={styles.btnGhostSmall}>
-                  Replace
-                </button>
-                <button type="button" style={styles.btnGhostSmall}>
-                  Replace All
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
       </div>
       </div>
 
@@ -2082,7 +2307,12 @@ export default function App() {
                 { label: "Toggle Governance", action: () => setActivityTab("governance"), hint: "" },
                 { label: "Toggle Settings", action: () => setActivityTab("settings"), hint: "" },
                 { label: "Close Tab", action: () => activeTabId && closeTab(activeTabId), hint: "Ctrl+W" },
-                { label: "Find in File", action: () => setFindReplaceOpen(true), hint: "Ctrl+F" },
+                {
+                  label: "Find in File",
+                  action: () => setFindRequest((n) => n + 1),
+                  hint: "Ctrl+F",
+                },
+                { label: "Search in Files", action: () => openWorkspaceSearch(), hint: "Ctrl+Shift+F" },
                 { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
                 ...THEMES.map((t) => ({
                   label: `Theme: ${t.name}`,
@@ -2729,56 +2959,6 @@ const styles: Record<string, React.CSSProperties> = {
     textAlign: "center",
     padding: 24,
   },
-  findReplaceOverlay: {
-    position: "absolute",
-    top: 0,
-    right: 0,
-    bottom: 0,
-    left: 0,
-    pointerEvents: "none",
-    zIndex: 50,
-  },
-  findReplacePanel: {
-    position: "absolute",
-    top: 40,
-    right: 12,
-    width: 320,
-    background: "var(--ide-side)",
-    border: "1px solid var(--ide-border-strong)",
-    borderRadius: 6,
-    padding: 10,
-    pointerEvents: "auto",
-    boxShadow: "var(--ide-shadow)",
-  },
-  findReplaceRow: {
-    display: "flex",
-    gap: 6,
-    marginBottom: 8,
-  },
-  findInput: {
-    flex: 1,
-    height: 24,
-    padding: "0 8px",
-    background: "var(--ide-bg)",
-    border: "1px solid var(--ide-input-border)",
-    borderRadius: 4,
-    color: "var(--ide-text)",
-    fontSize: 11,
-    outline: "none",
-  },
-  findReplaceActions: {
-    display: "flex",
-    gap: 6,
-  },
-  closeBtn: {
-    width: 24,
-    height: 24,
-    border: "none",
-    background: "transparent",
-    color: "var(--ide-muted)",
-    cursor: "pointer",
-    fontSize: 14,
-  },
   btnGhostSmall: {
     height: 22,
     padding: "0 8px",
@@ -3228,8 +3408,15 @@ const styles: Record<string, React.CSSProperties> = {
     gap: 8,
     marginTop: 2,
   },
+  searchBar: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    marginBottom: 6,
+  },
   searchInput: {
-    width: "100%",
+    flex: 1,
+    minWidth: 0,
     height: 26,
     padding: "0 8px",
     background: "var(--ide-bg)",
@@ -3238,12 +3425,41 @@ const styles: Record<string, React.CSSProperties> = {
     color: "var(--ide-text)",
     fontSize: 11,
     outline: "none",
+  },
+  searchToggle: {
+    width: 28,
+    height: 26,
+    flexShrink: 0,
+    padding: 0,
+    background: "var(--ide-btn-bg)",
+    border: "1px solid var(--ide-border-strong)",
+    borderRadius: 4,
+    color: "var(--ide-muted)",
+    fontSize: 10,
+    fontWeight: 700,
+    cursor: "pointer",
+  },
+  searchToggleActive: {
+    background: "var(--ide-accent)",
+    borderColor: "var(--ide-accent)",
+    color: "var(--ide-bg)",
+  },
+  searchSummary: {
+    fontSize: 10,
+    color: "var(--ide-muted)",
     marginBottom: 8,
+    lineHeight: 1.4,
+  },
+  searchError: {
+    fontSize: 10,
+    color: "var(--ide-danger)",
+    marginBottom: 8,
+    wordBreak: "break-word",
   },
   searchResults: {
     display: "flex",
     flexDirection: "column",
-    gap: 2,
+    gap: 6,
   },
   searchResultItem: {
     width: "100%",
@@ -3255,6 +3471,76 @@ const styles: Record<string, React.CSSProperties> = {
     textAlign: "left",
     cursor: "pointer",
     borderRadius: 4,
+  },
+  searchFileGroup: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 1,
+  },
+  searchFileHeader: {
+    display: "flex",
+    alignItems: "center",
+    gap: 6,
+    width: "100%",
+    padding: "4px 6px",
+    border: "none",
+    background: "transparent",
+    color: "var(--ide-text)",
+    fontSize: 11,
+    fontWeight: 600,
+    cursor: "pointer",
+    borderRadius: 4,
+    textAlign: "left",
+  },
+  searchFilePath: {
+    flex: 1,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+  },
+  searchFileCount: {
+    flexShrink: 0,
+    fontSize: 9,
+    fontWeight: 600,
+    padding: "1px 5px",
+    borderRadius: 8,
+    background: "var(--ide-btn-bg)",
+    color: "var(--ide-muted)",
+  },
+  searchMatchItem: {
+    display: "flex",
+    alignItems: "baseline",
+    gap: 6,
+    width: "100%",
+    padding: "3px 6px 3px 14px",
+    border: "none",
+    background: "transparent",
+    color: "var(--ide-text-soft)",
+    fontSize: 10,
+    cursor: "pointer",
+    borderRadius: 4,
+    textAlign: "left",
+  },
+  searchMatchLocation: {
+    flexShrink: 0,
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 9,
+    color: "var(--ide-muted)",
+  },
+  searchMatchPreview: {
+    flex: 1,
+    minWidth: 0,
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontFamily: "'JetBrains Mono', monospace",
+  },
+  searchFooter: {
+    marginTop: 8,
+    fontSize: 10,
+    color: "var(--ide-muted)",
+    lineHeight: 1.4,
   },
   workspaceBanner: {
     width: "100%",

@@ -167,6 +167,7 @@ pub fn run() {
             commands::get_workspace_info,
             commands::open_workspace,
             commands::list_workspace_files,
+            commands::search_workspace_files,
             commands::read_workspace_file,
             commands::read_workspace_file_bytes,
             commands::write_workspace_file,
