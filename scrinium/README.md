@@ -109,7 +109,7 @@ Each suite starts from a clean app config, builds isolated workspaces under the 
 
 ### Continuous integration
 
-`.github/workflows/ci.yml` has two jobs:
+The repository-root `.github/workflows/ci.yml` has two jobs (each runs with `scrinium/` as its working directory):
 
 - **checks** (Ubuntu): installs Tauri Linux dependencies, runs `cargo test --manifest-path src-tauri/Cargo.toml`, `npm run lint`, and `npm run build`.
 - **e2e-windows** (Windows): builds the release sidecar, launches `tauri dev` with WebView2 remote debugging on port 9222, runs `npm run e2e`, uploads the dev log, and tears down the process tree.
@@ -198,5 +198,6 @@ src-tauri/            Tauri host, workspace runtime, policy + sidecar orchestrat
 sidecar/anchor-audit/ Layer-2 audit sidecar (JSON-RPC over stdio)
 scripts/              sidecar build freshness helper
 scripts/e2e/          CDP harness, isolated fixtures, native E2E suites and sample assets
-.github/workflows/    CI (lint/build/Rust tests on Ubuntu, native E2E on Windows)
 ```
+
+CI lives at the repository root in `.github/workflows/ci.yml` (Ubuntu checks, Windows native E2E).

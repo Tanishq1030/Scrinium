@@ -13,6 +13,9 @@ jobs:
   checks:
     name: Lint, frontend build, Rust tests
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: scrinium
     steps:
       - uses: actions/checkout@v4
 
@@ -20,6 +23,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: scrinium/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -27,6 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            build-essential \
             libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
@@ -50,6 +55,9 @@ jobs:
   e2e-windows:
     name: Native Windows E2E
     runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: scrinium
     steps:
       - uses: actions/checkout@v4
 
@@ -57,6 +65,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
+          cache-dependency-path: scrinium/package-lock.json
 
       - uses: dtolnay/rust-toolchain@stable
 
