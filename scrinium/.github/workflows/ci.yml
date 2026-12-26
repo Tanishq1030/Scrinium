@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Lint, frontend build, Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev \
+            libsoup-3.0-dev \
+            libjavascriptcoregtk-4.1-dev
+
+      - run: npm ci
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Frontend lint
+        run: npm run lint
+
+      - name: Frontend build
+        run: npm run build
+
+  e2e-windows:
+    name: Native Windows E2E
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - run: npm ci
+
+      - name: Build bundled audit sidecar
+        run: npm run sidecar:build
+
+      - name: Start Scrinium dev app with WebView2 remote debugging
+        shell: pwsh
+        run: |
+          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+          $log = Join-Path $env:RUNNER_TEMP "tauri-dev.log"
+          $pidFile = Join-Path $env:RUNNER_TEMP "tauri-dev.pid"
+          $proc = Start-Process -FilePath "cmd.exe" `
+            -ArgumentList @("/c", "npx tauri dev > `"$log`" 2>&1") `
+            -PassThru -WindowStyle Hidden
+          Set-Content -Path $pidFile -Value $proc.Id -Encoding ascii
+
+          $deadline = (Get-Date).AddMinutes(15)
+          $ready = $false
+          while (-not $ready -and (Get-Date) -lt $deadline) {
+            try {
+              $targets = Invoke-RestMethod -Uri "http://127.0.0.1:9222/json" -TimeoutSec 2
+              $ready = [bool]($targets | Where-Object {
+                $_.type -eq "page" -and $_.url -match "localhost:5173"
+              })
+            } catch {}
+            if (-not $ready) { Start-Sleep -Seconds 3 }
+          }
+          if (-not $ready) {
+            if (Test-Path $log) { Get-Content $log -Tail 200 }
+            throw "Timed out waiting for the WebView2 remote debugging endpoint"
+          }
+          Write-Host "Scrinium dev app is ready for CDP E2E."
+
+      - name: Run native E2E suites
+        shell: pwsh
+        env:
+          SCRINIUM_E2E_PORT: "9222"
+          SCRINIUM_E2E_URL_INCLUDES: "localhost:5173"
+        run: npm run e2e
+
+      - name: Upload dev app log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tauri-dev-log
+          path: ${{ runner.temp }}/tauri-dev.log
+          if-no-files-found: ignore
+
+      - name: Stop Scrinium
+        if: always()
+        shell: pwsh
+        run: |
+          $pidFile = Join-Path $env:RUNNER_TEMP "tauri-dev.pid"
+          if (Test-Path $pidFile) {
+            $devPid = [int](Get-Content $pidFile)
+            taskkill /PID $devPid /T /F | Out-Null
+          }
+          Get-Process scrinium, cargo, "anchor-audit" -ErrorAction SilentlyContinue |
+            Stop-Process -Force -ErrorAction SilentlyContinue
+          exit 0

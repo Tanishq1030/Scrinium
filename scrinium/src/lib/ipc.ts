@@ -65,6 +65,9 @@ export interface SearchMatch {
   column: number;
   /** Trimmed preview of the matched line. */
   preview: string;
+  /** UTF-16 offsets of the matched text inside `preview`, for highlighting. */
+  highlightStart: number | null;
+  highlightEnd: number | null;
 }
 
 export interface SearchFileResult {
@@ -79,17 +82,68 @@ export interface SearchResponse {
 
 export interface SearchWorkspaceOptions {
   caseSensitive?: boolean;
+  wholeWord?: boolean;
+  useRegex?: boolean;
+  includeGlobs?: string[];
+  excludeGlobs?: string[];
+}
+
+export interface ReplaceFileResult {
+  path: string;
+  replacements: number;
+  allowed: boolean;
+  layer: string;
+  decision: string;
+  ruleIds: string[];
+  reason?: string | null;
+  warning?: string | null;
+}
+
+export interface ReplaceResponse {
+  files: ReplaceFileResult[];
+  replacedFiles: number;
+  totalReplacements: number;
+  blockedFiles: number;
+}
+
+export interface SessionState {
+  openTabs: string[];
+  activeTab: string | null;
+}
+
+export interface AuditHistoryEntry {
+  time: string;
+  path: string;
+  decision: string;
+  ruleIds: string[];
+  layer: string;
+  tone: string;
+  timestamp?: number | null;
+  reason?: string | null;
 }
 
 export interface ScriniumIpc {
   readonly transport: "tauri" | "mock";
   getWorkspaceInfo(): Promise<WorkspaceInfo>;
   openWorkspace(path: string): Promise<WorkspaceInfo>;
+  getRecentWorkspaces(): Promise<string[]>;
+  getSessionState(): Promise<SessionState>;
+  saveSessionState(state: SessionState): Promise<void>;
+  getAuditHistory(): Promise<AuditHistoryEntry[]>;
+  appendAuditHistory(entry: AuditHistoryEntry): Promise<AuditHistoryEntry[]>;
+  clearAuditHistory(): Promise<void>;
+  exportAuditHistory(entries: AuditHistoryEntry[]): Promise<string>;
   listWorkspaceFiles(): Promise<WorkspaceFileNode[]>;
+  listWorkspaceFolder(relPath: string): Promise<WorkspaceFileNode[]>;
   searchWorkspaceFiles(
     query: string,
     opts?: SearchWorkspaceOptions
   ): Promise<SearchResponse>;
+  replaceWorkspaceFiles(
+    query: string,
+    replacement: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<ReplaceResponse>;
   readWorkspaceFile(path: string): Promise<string>;
   readWorkspaceFileBytes(path: string): Promise<Uint8Array>;
   writeWorkspaceFile(path: string, content: string, opts?: WriteWorkspaceOptions): Promise<WriteVerdict>;
@@ -145,6 +199,9 @@ let mockWorkspace: WorkspaceInfo = {
   name: "scrinium-mock-workspace",
   policyPath: "scrinium-mock-workspace/anchor.policy.toml",
 };
+let mockRecentWorkspaces: string[] = [mockWorkspace.root];
+const mockSessions = new Map<string, SessionState>();
+const mockAuditHistory = new Map<string, AuditHistoryEntry[]>();
 
 function workspaceNameFromPath(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, "");
@@ -156,10 +213,115 @@ function normalizePath(path: string): string {
   return path.replace(/\\/g, "/").replace(/^\.\//, "").trim();
 }
 
+function splitMockGlobs(raw: string[] | undefined): string[] {
+  const patterns: string[] = [];
+  for (const entry of raw ?? []) {
+    let current = "";
+    let depth = 0;
+    for (const ch of entry) {
+      if (ch === "{") {
+        depth += 1;
+        current += ch;
+      } else if (ch === "}") {
+        depth = Math.max(0, depth - 1);
+        current += ch;
+      } else if ((ch === "," || ch === ";" || ch === "\n" || ch === "\r") && depth === 0) {
+        if (current.trim()) patterns.push(current.trim());
+        current = "";
+      } else {
+        current += ch;
+      }
+    }
+    if (current.trim()) patterns.push(current.trim());
+  }
+  return patterns;
+}
+
+function mockGlobToRegExp(pattern: string): RegExp {
+  let source = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        i += 1;
+        if (pattern[i + 1] === "/") {
+          i += 1;
+          source += "(?:.*/)?";
+        } else {
+          source += ".*";
+        }
+      } else {
+        source += "[^/]*";
+      }
+    } else if (ch === "?") {
+      source += "[^/]";
+    } else if (ch === "{") {
+      const close = pattern.indexOf("}", i + 1);
+      if (close === -1) {
+        source += "\\{";
+      } else {
+        const inner = pattern.slice(i + 1, close);
+        source += `(?:${inner
+          .split(",")
+          .map((alt) => alt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join("|")})`;
+        i = close;
+      }
+    } else {
+      source += ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(`${source}$`, "i");
+}
+
+function mockGlobAllows(relPath: string, opts?: SearchWorkspaceOptions): boolean {
+  const compile = (raw: string[] | undefined) =>
+    splitMockGlobs(raw)
+      .map((pattern) => {
+        const normalized = pattern
+          .replace(/\\/g, "/")
+          .replace(/^(\.\/)+/, "")
+          .replace(/^\/+/, "");
+        return {
+          regex: mockGlobToRegExp(normalized),
+          basename: !normalized.includes("/"),
+        };
+      })
+      .filter((entry) => entry.regex.source !== "^$");
+  const include = compile(opts?.includeGlobs);
+  const exclude = compile(opts?.excludeGlobs);
+  const fileName = relPath.split("/").pop() ?? relPath;
+  const matches = (entries: ReturnType<typeof compile>) =>
+    entries.some((entry) =>
+      entry.basename ? entry.regex.test(fileName) : entry.regex.test(relPath)
+    );
+  if (include.length > 0 && !matches(include)) return false;
+  return !matches(exclude);
+}
+
+function mockSearchRegex(query: string, opts?: SearchWorkspaceOptions): RegExp {
+  const source = opts?.useRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  try {
+    return new RegExp(source, opts?.caseSensitive ? "g" : "gi");
+  } catch (err) {
+    throw new Error(`Invalid regular expression: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+function isMockWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[\p{L}\p{N}_]/u.test(ch);
+}
+
+function mockWholeWordOk(line: string, index: number, length: number): boolean {
+  return (
+    !isMockWordChar(line[index - 1]) && !isMockWordChar(line[index + length])
+  );
+}
+
 function searchMockFiles(query: string, opts?: SearchWorkspaceOptions): SearchResponse {
   if (!query) return { results: [], truncated: false };
-  const caseSensitive = opts?.caseSensitive ?? false;
-  const needle = caseSensitive ? query : query.toLowerCase();
+  const regex = mockSearchRegex(query, opts);
+  const wholeWord = opts?.wholeWord ?? false;
   const results: SearchFileResult[] = [];
   let total = 0;
   let truncated = false;
@@ -167,19 +329,38 @@ function searchMockFiles(query: string, opts?: SearchWorkspaceOptions): SearchRe
   const entries = [...mockFiles.entries()].sort(([a], [b]) => a.localeCompare(b));
   for (const [filePath, content] of entries) {
     if (content.includes("\0")) continue;
+    if (!mockGlobAllows(filePath, opts)) continue;
     const matches: SearchMatch[] = [];
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
-      const haystack = caseSensitive ? line : line.toLowerCase();
-      const index = haystack.indexOf(needle);
-      if (index === -1) continue;
-      const chars = Array.from(line.trim());
-      const preview = chars.length > 240 ? `${chars.slice(0, 240).join("")}…` : chars.join("");
+      regex.lastIndex = 0;
+      let match: RegExpExecArray | null = null;
+      let accepted: RegExpExecArray | null = null;
+      while ((match = regex.exec(line)) !== null) {
+        if (match[0].length === 0) {
+          regex.lastIndex += 1;
+          continue;
+        }
+        if (wholeWord && !mockWholeWordOk(line, match.index, match[0].length)) {
+          continue;
+        }
+        accepted = match;
+        break;
+      }
+      if (!accepted) continue;
+      const trimmed = line.trim();
+      const chars = Array.from(trimmed);
+      const preview =
+        chars.length > 240 ? `${chars.slice(0, 240).join("")}…` : chars.join("");
+      const foundAt = preview.indexOf(accepted[0]);
       matches.push({
         line: i + 1,
-        column: haystack.slice(0, index).length + 1,
+        column: accepted.index + 1,
         preview,
+        highlightStart: foundAt === -1 ? null : foundAt,
+        highlightEnd:
+          foundAt === -1 ? null : foundAt + accepted[0].length,
       });
       total++;
       if (total >= 200) {
@@ -191,6 +372,84 @@ function searchMockFiles(query: string, opts?: SearchWorkspaceOptions): SearchRe
     if (truncated) break;
   }
   return { results, truncated };
+}
+
+function expandMockReplacement(replacement: string, match: RegExpExecArray): string {
+  return replacement.replace(/\$(\$|&|\d{1,2})/g, (whole, token: string) => {
+    if (token === "$") return "$";
+    if (token === "&") return match[0];
+    const index = Number(token);
+    return index > 0 && index < match.length ? (match[index] ?? "") : whole;
+  });
+}
+
+async function replaceMockFiles(
+  query: string,
+  replacement: string,
+  opts?: SearchWorkspaceOptions
+): Promise<ReplaceResponse> {
+  const response: ReplaceResponse = {
+    files: [],
+    replacedFiles: 0,
+    totalReplacements: 0,
+    blockedFiles: 0,
+  };
+  if (!query) return response;
+  const regex = mockSearchRegex(query, opts);
+  const wholeWord = opts?.wholeWord ?? false;
+  const entries = [...mockFiles.entries()].sort(([a], [b]) => a.localeCompare(b));
+  for (const [filePath, content] of entries) {
+    if (content.includes("\0")) continue;
+    if (!mockGlobAllows(filePath, opts)) continue;
+    let next = "";
+    let replacements = 0;
+    let last = 0;
+    regex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(content)) !== null) {
+      if (match[0].length === 0) {
+        regex.lastIndex += 1;
+        continue;
+      }
+      if (wholeWord && !mockWholeWordOk(content, match.index, match[0].length)) {
+        continue;
+      }
+      next += content.slice(last, match.index) + expandMockReplacement(replacement, match);
+      last = match.index + match[0].length;
+      replacements += 1;
+    }
+    if (replacements > 0) next += content.slice(last);
+    if (replacements === 0) continue;
+    let verdict: WriteVerdict;
+    try {
+      verdict = await mockIpc.writeWorkspaceFile(filePath, next);
+    } catch (err) {
+      verdict = {
+        allowed: false,
+        layer: "io",
+        decision: "block",
+        ruleIds: [],
+        reason: err instanceof Error ? err.message : String(err),
+      };
+    }
+    response.files.push({
+      path: filePath,
+      replacements,
+      allowed: verdict.allowed,
+      layer: verdict.layer ?? "layer-1",
+      decision: verdict.decision ?? (verdict.allowed ? "allow" : "block"),
+      ruleIds: verdict.ruleIds ?? [],
+      reason: verdict.reason,
+      warning: verdict.warning,
+    });
+    if (verdict.allowed) {
+      response.replacedFiles += 1;
+      response.totalReplacements += replacements;
+    } else {
+      response.blockedFiles += 1;
+    }
+  }
+  return response;
 }
 
 function isSafeMockPath(normalized: string): boolean {
@@ -379,11 +638,77 @@ const mockIpc: ScriniumIpc = {
       name,
       policyPath: `${trimmed}/anchor.policy.toml`,
     };
+    mockRecentWorkspaces = [
+      trimmed,
+      ...mockRecentWorkspaces.filter((entry) => entry !== trimmed),
+    ].slice(0, 8);
     return { ...mockWorkspace };
+  },
+
+  async getRecentWorkspaces(): Promise<string[]> {
+    return [...mockRecentWorkspaces];
+  },
+
+  async getSessionState(): Promise<SessionState> {
+    const session = mockSessions.get(mockWorkspace.root);
+    return session
+      ? { openTabs: [...session.openTabs], activeTab: session.activeTab }
+      : { openTabs: [], activeTab: null };
+  },
+
+  async saveSessionState(state: SessionState): Promise<void> {
+    const openTabs = [...new Set(state.openTabs)].slice(0, 32);
+    const activeTab =
+      state.activeTab && openTabs.includes(state.activeTab)
+        ? state.activeTab
+        : null;
+    if (openTabs.length === 0) {
+      mockSessions.delete(mockWorkspace.root);
+    } else {
+      mockSessions.set(mockWorkspace.root, { openTabs, activeTab });
+    }
+  },
+
+  async getAuditHistory(): Promise<AuditHistoryEntry[]> {
+    return [...(mockAuditHistory.get(mockWorkspace.root) ?? [])];
+  },
+
+  async appendAuditHistory(entry: AuditHistoryEntry): Promise<AuditHistoryEntry[]> {
+    const next = [entry, ...(mockAuditHistory.get(mockWorkspace.root) ?? [])].slice(
+      0,
+      500
+    );
+    mockAuditHistory.set(mockWorkspace.root, next);
+    return [...next];
+  },
+
+  async clearAuditHistory(): Promise<void> {
+    mockAuditHistory.delete(mockWorkspace.root);
+  },
+
+  async exportAuditHistory(entries: AuditHistoryEntry[]): Promise<string> {
+    return `scrinium-mock-audit-${Date.now()}.json (${entries.length} entries)`;
   },
 
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return buildMockTree();
+  },
+
+  async listWorkspaceFolder(relPath: string): Promise<WorkspaceFileNode[]> {
+    const key = normalizePath(relPath).replace(/\/+$/, "");
+    const stack = [...buildMockTree()];
+    let found: WorkspaceFileNode | null = null;
+    while (stack.length > 0) {
+      const node = stack.pop()!;
+      if (node.path === key) {
+        found = node;
+        break;
+      }
+      if (node.children) stack.push(...node.children);
+    }
+    if (!found) throw new Error(`Folder not found: ${key}`);
+    if (found.type !== "folder") throw new Error(`Not a folder: ${key}`);
+    return found.children ?? [];
   },
 
   async searchWorkspaceFiles(
@@ -391,6 +716,14 @@ const mockIpc: ScriniumIpc = {
     opts?: SearchWorkspaceOptions
   ): Promise<SearchResponse> {
     return searchMockFiles(query, opts);
+  },
+
+  async replaceWorkspaceFiles(
+    query: string,
+    replacement: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<ReplaceResponse> {
+    return replaceMockFiles(query, replacement, opts);
   },
 
   async readWorkspaceFile(path: string): Promise<string> {
@@ -641,8 +974,45 @@ const tauriIpc: ScriniumIpc = {
     return tauriInvoke<WorkspaceInfo>("open_workspace", { path });
   },
 
+  async getRecentWorkspaces(): Promise<string[]> {
+    return tauriInvoke<string[]>("get_recent_workspaces");
+  },
+
+  async getSessionState(): Promise<SessionState> {
+    return tauriInvoke<SessionState>("get_session_state");
+  },
+
+  async saveSessionState(state: SessionState): Promise<void> {
+    await tauriInvoke("save_session_state", {
+      openTabs: state.openTabs,
+      activeTab: state.activeTab,
+    });
+  },
+
+  async getAuditHistory(): Promise<AuditHistoryEntry[]> {
+    return tauriInvoke<AuditHistoryEntry[]>("get_audit_history");
+  },
+
+  async appendAuditHistory(entry: AuditHistoryEntry): Promise<AuditHistoryEntry[]> {
+    return tauriInvoke<AuditHistoryEntry[]>("append_audit_history", { entry });
+  },
+
+  async clearAuditHistory(): Promise<void> {
+    await tauriInvoke("clear_audit_history");
+  },
+
+  async exportAuditHistory(entries: AuditHistoryEntry[]): Promise<string> {
+    return tauriInvoke<string>("export_audit_history", { entries });
+  },
+
   async listWorkspaceFiles(): Promise<WorkspaceFileNode[]> {
     return tauriInvoke<WorkspaceFileNode[]>("list_workspace_files");
+  },
+
+  async listWorkspaceFolder(relPath: string): Promise<WorkspaceFileNode[]> {
+    return tauriInvoke<WorkspaceFileNode[]>("list_workspace_folder", {
+      relPath: normalizePath(relPath),
+    });
   },
 
   async searchWorkspaceFiles(
@@ -651,7 +1021,31 @@ const tauriIpc: ScriniumIpc = {
   ): Promise<SearchResponse> {
     return tauriInvoke<SearchResponse>("search_workspace_files", {
       query,
-      caseSensitive: opts?.caseSensitive ?? false,
+      options: {
+        caseSensitive: opts?.caseSensitive ?? false,
+        wholeWord: opts?.wholeWord ?? false,
+        useRegex: opts?.useRegex ?? false,
+        includeGlobs: opts?.includeGlobs ?? [],
+        excludeGlobs: opts?.excludeGlobs ?? [],
+      },
+    });
+  },
+
+  async replaceWorkspaceFiles(
+    query: string,
+    replacement: string,
+    opts?: SearchWorkspaceOptions
+  ): Promise<ReplaceResponse> {
+    return tauriInvoke<ReplaceResponse>("replace_workspace_files", {
+      query,
+      replacement,
+      options: {
+        caseSensitive: opts?.caseSensitive ?? false,
+        wholeWord: opts?.wholeWord ?? false,
+        useRegex: opts?.useRegex ?? false,
+        includeGlobs: opts?.includeGlobs ?? [],
+        excludeGlobs: opts?.excludeGlobs ?? [],
+      },
     });
   },
 

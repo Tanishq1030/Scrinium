@@ -17,6 +17,8 @@ interface YggdrasilExplorerProps {
     event: React.MouseEvent<HTMLButtonElement>,
     node: WorkspaceNode
   ) => void;
+  /** Called when a lazily loaded folder is expanded for the first time. */
+  onLoadChildren?: (path: string) => void | Promise<void>;
 }
 
 export default function YggdrasilExplorer({
@@ -25,6 +27,7 @@ export default function YggdrasilExplorer({
   dirtyPaths = new Set<string>(),
   onOpen,
   onContextMenu,
+  onLoadChildren,
 }: YggdrasilExplorerProps) {
   // Track explicit user toggles per folder. Folders without an override
   // follow `node.expanded` from the latest `nodes` prop, so refreshed
@@ -32,6 +35,9 @@ export default function YggdrasilExplorer({
   const [expandedOverrides, setExpandedOverrides] = useState<
     ReadonlyMap<string, boolean>
   >(() => new Map());
+  const [loadingPaths, setLoadingPaths] = useState<ReadonlySet<string>>(
+    () => new Set()
+  );
 
   function toggle(path: string, nextExpanded: boolean) {
     setExpandedOverrides((previous) => {
@@ -39,6 +45,25 @@ export default function YggdrasilExplorer({
       next.set(path, nextExpanded);
       return next;
     });
+  }
+
+  async function handleFolderClick(path: string, nextExpanded: boolean) {
+    if (nextExpanded && loadingPaths.has(path)) return;
+    toggle(path, nextExpanded);
+    if (!nextExpanded || !onLoadChildren) return;
+    setLoadingPaths((previous) => new Set(previous).add(path));
+    try {
+      await onLoadChildren(path);
+    } catch {
+      // Leave the folder collapsed so the user can retry the lazy load.
+      toggle(path, false);
+    } finally {
+      setLoadingPaths((previous) => {
+        const next = new Set(previous);
+        next.delete(path);
+        return next;
+      });
+    }
   }
 
   function renderNodes(items: WorkspaceNode[], depth = 0) {
@@ -62,6 +87,7 @@ export default function YggdrasilExplorer({
             expandedOverrides.get(node.path) ?? Boolean(node.expanded);
           const isActive = activePath === node.path;
           const isDirty = dirtyPaths.has(node.path);
+          const isLoading = loadingPaths.has(node.path);
 
           return (
             <li
@@ -77,7 +103,14 @@ export default function YggdrasilExplorer({
                 data-kind={node.type}
                 onClick={() => {
                   if (isFolder) {
-                    toggle(node.path, !isExpanded);
+                    if (isLoading) return;
+                    // Lazy folders have `children === undefined`; expanding
+                    // triggers onLoadChildren so the host can fetch them.
+                    if (node.children == null && onLoadChildren) {
+                      void handleFolderClick(node.path, true);
+                    } else {
+                      toggle(node.path, !isExpanded);
+                    }
                   } else {
                     onOpen(node.path);
                   }
@@ -114,9 +147,11 @@ export default function YggdrasilExplorer({
                   }}
                 >
                   {isFolder
-                    ? isExpanded
-                      ? "−"
-                      : "+"
+                    ? isLoading
+                      ? "…"
+                      : isExpanded
+                        ? "−"
+                        : "+"
                     : "·"}
                 </span>
 

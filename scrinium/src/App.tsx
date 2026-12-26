@@ -12,7 +12,10 @@ import YggdrasilExplorer, {
 } from "./components/YggdrasilExplorer";
 import {
   scriniumIpc,
+  type AuditHistoryEntry,
+  type ReplaceResponse,
   type SearchResponse,
+  type SearchWorkspaceOptions,
   type WorkspaceInfo,
   type WriteVerdict,
   type WriteApproval,
@@ -250,6 +253,58 @@ function flattenFiles(nodes: WorkspaceNode[]): WorkspaceNode[] {
   );
 }
 
+/** Replace one lazily loaded folder's children in the explorer tree. */
+function attachFolderChildren(
+  nodes: WorkspaceNode[],
+  targetPath: string,
+  children: WorkspaceNode[]
+): WorkspaceNode[] {
+  return nodes.map((node) => {
+    if (node.path === targetPath) {
+      return { ...node, children, expanded: true };
+    }
+    if (node.type === "folder" && node.children) {
+      return {
+        ...node,
+        children: attachFolderChildren(node.children, targetPath, children),
+      };
+    }
+    return node;
+  });
+}
+
+function workspaceBaseName(path: string): string {
+  const trimmed = path.replace(/[\\/]+$/, "");
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+/** Highlight the matched slice of a search preview (UTF-16 offsets). */
+function renderSearchPreview(
+  preview: string,
+  highlightStart: number | null,
+  highlightEnd: number | null
+): React.ReactNode {
+  if (
+    highlightStart === null ||
+    highlightEnd === null ||
+    highlightStart < 0 ||
+    highlightEnd <= highlightStart ||
+    highlightEnd > preview.length
+  ) {
+    return preview;
+  }
+  return (
+    <>
+      {preview.slice(0, highlightStart)}
+      <mark className="scrinium-search-highlight" style={styles.searchHighlight}>
+        {preview.slice(highlightStart, highlightEnd)}
+      </mark>
+      {preview.slice(highlightEnd)}
+    </>
+  );
+}
+
 function pathPromptMeta(prompt: PathPromptState) {
   switch (prompt.kind) {
     case "newFile":
@@ -315,9 +370,25 @@ export default function App() {
   const [findRequest, setFindRequest] = useState(0);
   const [fileSearchQuery, setFileSearchQuery] = useState("");
   const [fileSearchCaseSensitive, setFileSearchCaseSensitive] = useState(false);
+  const [fileSearchWholeWord, setFileSearchWholeWord] = useState(false);
+  const [fileSearchUseRegex, setFileSearchUseRegex] = useState(false);
+  const [fileSearchIncludeGlobs, setFileSearchIncludeGlobs] = useState("");
+  const [fileSearchExcludeGlobs, setFileSearchExcludeGlobs] = useState("");
   const [fileSearchResponse, setFileSearchResponse] = useState<SearchResponse | null>(
     null
   );
+  const [fileSearchReplacement, setFileSearchReplacement] = useState("");
+  const [fileSearchReplaceOpen, setFileSearchReplaceOpen] = useState(false);
+  const [fileSearchReplaceBusy, setFileSearchReplaceBusy] = useState(false);
+  const [fileSearchReplaceResult, setFileSearchReplaceResult] =
+    useState<ReplaceResponse | null>(null);
+  const [fileSearchReplaceError, setFileSearchReplaceError] = useState<
+    string | null
+  >(null);
+  const [collapsedSearchPaths, setCollapsedSearchPaths] = useState<
+    ReadonlySet<string>
+  >(() => new Set());
+  const [fileSearchNonce, setFileSearchNonce] = useState(0);
   const [fileSearchLoading, setFileSearchLoading] = useState(false);
   const [fileSearchError, setFileSearchError] = useState<string | null>(null);
   const searchRequestRef = useRef(0);
@@ -325,10 +396,12 @@ export default function App() {
 
   // Workspace state
   const [workspaceInfo, setWorkspaceInfo] = useState<WorkspaceInfo | null>(null);
+  const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>([]);
   const [workspacePromptOpen, setWorkspacePromptOpen] = useState(false);
   const [workspacePromptValue, setWorkspacePromptValue] = useState("");
   const [workspacePromptError, setWorkspacePromptError] = useState<string | null>(null);
   const [workspacePromptBusy, setWorkspacePromptBusy] = useState(false);
+  const [sessionRestored, setSessionRestored] = useState(false);
 
   // Unsaved-buffer guard for closing tabs and switching workspaces.
   const [unsavedConfirm, setUnsavedConfirm] = useState<
@@ -386,17 +459,11 @@ export default function App() {
   const [pendingApproval, setPendingApproval] = useState<PendingApproval | null>(
     null
   );
+  const [approvalReviewOpen, setApprovalReviewOpen] = useState(false);
   const [diagnostics, setDiagnostics] = useState<Diagnostic[]>([]);
-  const [auditLog, setAuditLog] = useState<
-    Array<{
-      time: string;
-      path: string;
-      decision: "allow" | "block" | "require_approval";
-      ruleIds: string[];
-      layer: string;
-      tone: "ok" | "warn" | "error";
-    }>
-  >([]);
+  const [auditLog, setAuditLog] = useState<AuditHistoryEntry[]>([]);
+  const [auditBusy, setAuditBusy] = useState<"export" | "clear" | null>(null);
+  const [auditNotice, setAuditNotice] = useState<string | null>(null);
 
   // Derived
   const theme = useMemo(() => getTheme(themeId), [themeId]);
@@ -418,6 +485,40 @@ export default function App() {
       ) ?? 0,
     [fileSearchResponse]
   );
+  const fileSearchOptions = useMemo<SearchWorkspaceOptions>(
+    () => ({
+      caseSensitive: fileSearchCaseSensitive,
+      wholeWord: fileSearchWholeWord,
+      useRegex: fileSearchUseRegex,
+      includeGlobs: fileSearchIncludeGlobs.trim()
+        ? [fileSearchIncludeGlobs.trim()]
+        : [],
+      excludeGlobs: fileSearchExcludeGlobs.trim()
+        ? [fileSearchExcludeGlobs.trim()]
+        : [],
+    }),
+    [
+      fileSearchCaseSensitive,
+      fileSearchWholeWord,
+      fileSearchUseRegex,
+      fileSearchIncludeGlobs,
+      fileSearchExcludeGlobs,
+    ]
+  );
+  const pendingApprovalTab = useMemo(
+    () =>
+      pendingApproval
+        ? (tabs.find(
+            (t) =>
+              t.kind === "text" &&
+              t.path === normalizeRelPath(pendingApproval.path)
+          ) ?? null)
+        : null,
+    [pendingApproval, tabs]
+  );
+  const pendingPolicyLabel = workspaceInfo?.policyPath
+    ? "Edit anchor.policy.toml"
+    : "Create anchor.policy.toml";
 
   const openWorkspaceSearch = useCallback(() => {
     setSidebarCollapsed(false);
@@ -485,17 +586,28 @@ export default function App() {
       decision: "allow" | "block" | "require_approval",
       ruleIds: string[],
       layer: string,
-      tone: "ok" | "warn" | "error"
+      tone: "ok" | "warn" | "error",
+      reason?: string
     ) => {
       const time = new Date().toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
         second: "2-digit",
       });
-      setAuditLog((prev) => [
-        { time, path, decision, ruleIds, layer, tone },
-        ...prev.slice(0, 49),
-      ]);
+      const entry: AuditHistoryEntry = {
+        time,
+        path,
+        decision,
+        ruleIds,
+        layer,
+        tone,
+        timestamp: Date.now(),
+        ...(reason ? { reason } : {}),
+      };
+      setAuditLog((prev) => [entry, ...prev.slice(0, 499)]);
+      // Persist off the UI thread; an append failure must not interrupt the
+      // write verdict that produced it.
+      void scriniumIpc.appendAuditHistory(entry).catch(() => {});
     },
     []
   );
@@ -535,6 +647,12 @@ export default function App() {
     } finally {
       if (manual) setIsRefreshingTree(false);
     }
+  }, []);
+
+  const loadFolderChildren = useCallback(async (path: string) => {
+    const normalized = normalizeRelPath(path).replace(/\/+$/, "");
+    const children = await scriniumIpc.listWorkspaceFolder(normalized);
+    setFileTree((prev) => attachFolderChildren(prev, normalized, children));
   }, []);
 
   const openFile = useCallback(
@@ -618,18 +736,30 @@ export default function App() {
     [tabs, queueReveal]
   );
 
+  function markSearchCriteriaChanged() {
+    setFileSearchReplaceResult(null);
+    setFileSearchReplaceError(null);
+    if (fileSearchQuery.length > 0) {
+      setFileSearchLoading(true);
+      setFileSearchError(null);
+    }
+  }
+
   // Workspace content search, debounced so typing does not spawn a filesystem
   // walk per keystroke. Only the latest request id may update the results.
   useEffect(() => {
     const requestId = ++searchRequestRef.current;
-    if (activityTab !== "search" || fileSearchQuery.length === 0) return;
+    if (activityTab !== "search" || fileSearchQuery.length === 0) {
+      return;
+    }
     const timer = window.setTimeout(async () => {
       setFileSearchLoading(true);
       setFileSearchError(null);
+      setFileSearchReplaceError(null);
       try {
         const response = await scriniumIpc.searchWorkspaceFiles(
           fileSearchQuery,
-          { caseSensitive: fileSearchCaseSensitive }
+          fileSearchOptions
         );
         if (requestId !== searchRequestRef.current) return;
         setFileSearchResponse(response);
@@ -647,8 +777,107 @@ export default function App() {
   }, [
     activityTab,
     fileSearchQuery,
-    fileSearchCaseSensitive,
+    fileSearchOptions,
     workspaceInfo?.root,
+    fileSearchNonce,
+  ]);
+
+  const handleReplaceAll = useCallback(async () => {
+    if (!fileSearchQuery || fileSearchReplaceBusy) return;
+    setFileSearchReplaceBusy(true);
+    setFileSearchReplaceError(null);
+    setFileSearchReplaceResult(null);
+    try {
+      const result = await scriniumIpc.replaceWorkspaceFiles(
+        fileSearchQuery,
+        fileSearchReplacement,
+        fileSearchOptions
+      );
+      setFileSearchReplaceResult(result);
+      for (const file of result.files) {
+        const decision: "allow" | "block" | "require_approval" = file.allowed
+          ? "allow"
+          : file.decision === "require_approval"
+            ? "require_approval"
+            : "block";
+        const verdict: WriteVerdict = {
+          allowed: file.allowed,
+          reason: file.reason ?? undefined,
+          layer: file.layer,
+          decision,
+          ruleIds: file.ruleIds,
+          warning: file.warning,
+        };
+        setLastVerdict(verdict);
+        if (file.allowed) {
+          removeDiagnostic(file.path);
+          pushAuditLog(
+            file.path,
+            "allow",
+            file.ruleIds,
+            file.layer,
+            file.warning ? "warn" : "ok",
+            file.reason ?? undefined
+          );
+        } else {
+          addDiagnostic(file.path, verdict);
+          pushAuditLog(
+            file.path,
+            decision,
+            file.ruleIds,
+            file.layer,
+            decision === "require_approval" ? "warn" : "error",
+            file.reason ?? undefined
+          );
+        }
+      }
+      if (result.replacedFiles > 0) {
+        await refreshFileTree(false);
+        // Refresh clean open tabs whose files were rewritten on disk. Dirty
+        // buffers keep the user's edits and are never overwritten here.
+        const modified = result.files
+          .filter((file) => file.allowed)
+          .map((file) => file.path);
+        const loaded = await Promise.all(
+          modified.map(async (path) => {
+            try {
+              return [path, await scriniumIpc.readWorkspaceFile(path)] as const;
+            } catch {
+              return null;
+            }
+          })
+        );
+        const updates = new Map(
+          loaded.filter(
+            (entry): entry is readonly [string, string] => entry !== null
+          )
+        );
+        if (updates.size > 0) {
+          setTabs((prev) =>
+            prev.map((tab) => {
+              if (tab.kind !== "text" || tab.dirty) return tab;
+              const next = updates.get(tab.path);
+              if (next === undefined) return tab;
+              return { ...tab, content: next, savedContent: next, dirty: false };
+            })
+          );
+        }
+      }
+      setFileSearchNonce((nonce) => nonce + 1);
+    } catch (err) {
+      setFileSearchReplaceError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFileSearchReplaceBusy(false);
+    }
+  }, [
+    fileSearchQuery,
+    fileSearchReplacement,
+    fileSearchOptions,
+    fileSearchReplaceBusy,
+    addDiagnostic,
+    removeDiagnostic,
+    pushAuditLog,
+    refreshFileTree,
   ]);
 
   useEffect(() => {
@@ -787,13 +1016,21 @@ export default function App() {
             })
           );
           setActiveTabId((current) => (current === tab.id ? path : current));
+          if (path === "anchor.policy.toml") {
+            // Refresh WorkspaceInfo so policyPath reflects a newly created file.
+            void scriniumIpc
+              .getWorkspaceInfo()
+              .then((info) => setWorkspaceInfo(info))
+              .catch(() => {});
+          }
           void refreshFileTree(false);
           pushAuditLog(
             path,
             "allow",
             verdict.ruleIds ?? [],
             verdict.layer ?? "layer-1",
-            verdict.warning ? "warn" : "ok"
+            verdict.warning ? "warn" : "ok",
+            verdict.reason ?? undefined
           );
           return verdict;
         }
@@ -867,9 +1104,63 @@ export default function App() {
     const path = normalizeRelPath(pendingApproval.path);
     const tab = tabs.find((t) => t.path === path && t.kind === "text");
     if (!tab) return;
+    setApprovalReviewOpen(false);
     setActiveTabId(tab.id);
     await saveTab(tab, path, { approveOverride: true });
   }, [pendingApproval, tabs, saveTab]);
+
+  const openPolicyFile = useCallback(() => {
+    if (workspaceInfo?.policyPath) {
+      void openFile("anchor.policy.toml");
+      return;
+    }
+    // No policy file yet: open the New File dialog prefilled at the root.
+    setPathPrompt({ kind: "newFile" });
+    setPathPromptValue("anchor.policy.toml");
+    setPathPromptError(null);
+  }, [workspaceInfo?.policyPath, openFile]);
+
+  const handleExportAudit = useCallback(async () => {
+    if (auditBusy) return;
+    setAuditBusy("export");
+    setAuditNotice(null);
+    try {
+      const exportedPath = await scriniumIpc.exportAuditHistory(auditLog);
+      setAuditNotice(`Exported ${auditLog.length} event(s) to ${exportedPath}`);
+    } catch (err) {
+      setAuditNotice(
+        `Export failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setAuditBusy(null);
+    }
+  }, [auditBusy, auditLog]);
+
+  const handleClearAudit = useCallback(async () => {
+    if (auditBusy) return;
+    setAuditBusy("clear");
+    setAuditNotice(null);
+    try {
+      await scriniumIpc.clearAuditHistory();
+      setAuditLog([]);
+      setAuditNotice("Audit history cleared.");
+    } catch (err) {
+      setAuditNotice(
+        `Clear failed: ${err instanceof Error ? err.message : String(err)}`
+      );
+    } finally {
+      setAuditBusy(null);
+    }
+  }, [auditBusy]);
+
+  const toggleSearchFileCollapsed = useCallback((path: string) => {
+    setCollapsedSearchPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  }, []);
 
   /* ------------------------------------------------------------------ */
   /* Workspace switching                                                 */
@@ -889,13 +1180,26 @@ export default function App() {
     setTabs([]);
     setActiveTabId(null);
     setPendingApproval(null);
+    setApprovalReviewOpen(false);
     setDiagnostics([]);
     setAuditLog([]);
+    setAuditNotice(null);
+    setAuditBusy(null);
     setLastVerdict(null);
     setContextMenu(null);
     setExplorerFilter("");
     setFileSearchQuery("");
     setFileSearchCaseSensitive(false);
+    setFileSearchWholeWord(false);
+    setFileSearchUseRegex(false);
+    setFileSearchIncludeGlobs("");
+    setFileSearchExcludeGlobs("");
+    setFileSearchReplacement("");
+    setFileSearchReplaceOpen(false);
+    setFileSearchReplaceBusy(false);
+    setFileSearchReplaceResult(null);
+    setFileSearchReplaceError(null);
+    setCollapsedSearchPaths(new Set());
     setFileSearchResponse(null);
     setFileSearchLoading(false);
     setFileSearchError(null);
@@ -910,8 +1214,14 @@ export default function App() {
     setDeleteTarget(null);
     setDeleteError(null);
     try {
-      const nodes = await scriniumIpc.listWorkspaceFiles();
+      const [nodes, history, recent] = await Promise.all([
+        scriniumIpc.listWorkspaceFiles().catch(() => []),
+        scriniumIpc.getAuditHistory().catch(() => []),
+        scriniumIpc.getRecentWorkspaces().catch(() => []),
+      ]);
       setFileTree(nodes);
+      setAuditLog(history);
+      setRecentWorkspaces(recent);
     } catch {
       setFileTree([]);
     }
@@ -932,6 +1242,17 @@ export default function App() {
     }
   }
 
+  async function requestWorkspaceSwitch(path: string) {
+    if (workspacePromptBusy) return;
+    if (tabs.some((t) => t.dirty)) {
+      setWorkspacePromptError(null);
+      setUnsavedBusy(null);
+      setUnsavedConfirm({ kind: "switchWorkspace", root: path });
+      return;
+    }
+    await performWorkspaceSwitch(path);
+  }
+
   async function handleWorkspaceSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (workspacePromptBusy) return;
@@ -940,13 +1261,7 @@ export default function App() {
       setWorkspacePromptError("Enter a workspace folder path.");
       return;
     }
-    if (tabs.some((t) => t.dirty)) {
-      setWorkspacePromptError(null);
-      setUnsavedBusy(null);
-      setUnsavedConfirm({ kind: "switchWorkspace", root: path });
-      return;
-    }
-    await performWorkspaceSwitch(path);
+    await requestWorkspaceSwitch(path);
   }
 
   async function handleUnsavedSave() {
@@ -1354,15 +1669,66 @@ export default function App() {
         const info = await scriniumIpc.getWorkspaceInfo();
         if (cancelled) return;
         setWorkspaceInfo(info);
-        const nodes = await scriniumIpc.listWorkspaceFiles();
+        const [nodes, history, recent, session] = await Promise.all([
+          scriniumIpc.listWorkspaceFiles().catch(() => null),
+          scriniumIpc.getAuditHistory().catch(() => [] as AuditHistoryEntry[]),
+          scriniumIpc.getRecentWorkspaces().catch(() => [] as string[]),
+          scriniumIpc
+            .getSessionState()
+            .catch(() => ({ openTabs: [] as string[], activeTab: null })),
+        ]);
         if (cancelled) return;
-        setFileTree(nodes);
+        setFileTree(
+          nodes ?? (scriniumIpc.transport === "mock" ? MOCK_FILE_TREE : [])
+        );
+        setAuditLog(history);
+        setRecentWorkspaces(recent);
+
+        // Restore tabs from the persisted session (paths only; contents are
+        // re-read from disk so unsaved edits are never silently resurrected).
+        const restored: OpenTab[] = [];
+        for (const rawPath of session.openTabs) {
+          const path = normalizeRelPath(rawPath);
+          if (!path || restored.some((tab) => tab.path === path)) continue;
+          const meta = tabMetaForPath(path);
+          if (meta.kind !== "text") {
+            restored.push(previewOnlyTab(path, meta.kind));
+            continue;
+          }
+          try {
+            const content = await scriniumIpc.readWorkspaceFile(path);
+            restored.push({
+              id: path,
+              path,
+              content,
+              savedContent: content,
+              ...meta,
+              dirty: false,
+              pinned: false,
+            });
+          } catch {
+            // Skip tabs whose file disappeared since the session was saved.
+          }
+        }
+        if (cancelled) return;
+        if (restored.length > 0) {
+          setTabs((prev) => (prev.length > 0 ? prev : restored));
+          const wantedActive = session.activeTab
+            ? normalizeRelPath(session.activeTab)
+            : null;
+          const restoredActive =
+            restored.find((tab) => tab.path === wantedActive) ??
+            restored[restored.length - 1];
+          setActiveTabId((prev) => prev ?? restoredActive.id);
+        }
       } catch {
         // Keep a graceful state if the host cannot describe the workspace.
         // The built-in tree is only ever a fallback for the browser mock.
         if (!cancelled) {
           setFileTree(scriniumIpc.transport === "mock" ? MOCK_FILE_TREE : []);
         }
+      } finally {
+        if (!cancelled) setSessionRestored(true);
       }
     })();
     return () => {
@@ -1370,12 +1736,33 @@ export default function App() {
     };
   }, []);
 
+  // Persist open tabs (workspace-relative paths) after edits settle. This runs
+  // only after the initial restore so a blank startup cannot erase a session.
+  useEffect(() => {
+    if (!sessionRestored || !workspaceInfo?.root) return;
+    const timer = window.setTimeout(() => {
+      void scriniumIpc
+        .saveSessionState({
+          openTabs: tabs.map((tab) => tab.path),
+          activeTab: activeTab?.path ?? null,
+        })
+        .catch(() => {});
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [sessionRestored, workspaceInfo?.root, tabs, activeTab?.path]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       // Modal dialogs trap shortcuts; Escape dismisses them.
       if (unsavedConfirm) {
         if (e.key === "Escape" && !unsavedBusy) {
           setUnsavedConfirm(null);
+        }
+        return;
+      }
+      if (approvalReviewOpen) {
+        if (e.key === "Escape") {
+          setApprovalReviewOpen(false);
         }
         return;
       }
@@ -1504,6 +1891,7 @@ export default function App() {
     deleteBusy,
     unsavedConfirm,
     unsavedBusy,
+    approvalReviewOpen,
     activeTabId,
     closeTab,
   ]);
@@ -1714,6 +2102,7 @@ export default function App() {
                     type: node.type,
                   });
                 }}
+                onLoadChildren={(path) => loadFolderChildren(path)}
               />
             )}
           </div>
@@ -1729,6 +2118,8 @@ export default function App() {
                 onChange={(e) => {
                   const value = e.target.value;
                   setFileSearchQuery(value);
+                  setFileSearchReplaceResult(null);
+                  setFileSearchReplaceError(null);
                   if (value.length === 0) {
                     searchRequestRef.current += 1;
                     setFileSearchResponse(null);
@@ -1736,6 +2127,7 @@ export default function App() {
                     setFileSearchLoading(false);
                   } else {
                     setFileSearchLoading(true);
+                    setFileSearchError(null);
                   }
                 }}
                 placeholder="Search in files..."
@@ -1747,7 +2139,7 @@ export default function App() {
                 className="scrinium-search-case"
                 onClick={() => {
                   setFileSearchCaseSensitive((value) => !value);
-                  if (fileSearchQuery.length > 0) setFileSearchLoading(true);
+                  markSearchCriteriaChanged();
                 }}
                 style={{
                   ...styles.searchToggle,
@@ -1759,6 +2151,121 @@ export default function App() {
               >
                 Aa
               </button>
+              <button
+                type="button"
+                className="scrinium-search-word"
+                onClick={() => {
+                  setFileSearchWholeWord((value) => !value);
+                  markSearchCriteriaChanged();
+                }}
+                style={{
+                  ...styles.searchToggle,
+                  ...(fileSearchWholeWord ? styles.searchToggleActive : {}),
+                }}
+                title="Match Whole Word"
+                aria-label="Match Whole Word"
+                aria-pressed={fileSearchWholeWord}
+              >
+                W
+              </button>
+              <button
+                type="button"
+                className="scrinium-search-regex"
+                onClick={() => {
+                  setFileSearchUseRegex((value) => !value);
+                  markSearchCriteriaChanged();
+                }}
+                style={{
+                  ...styles.searchToggle,
+                  ...(fileSearchUseRegex ? styles.searchToggleActive : {}),
+                }}
+                title="Use Regular Expression"
+                aria-label="Use Regular Expression"
+                aria-pressed={fileSearchUseRegex}
+              >
+                .*
+              </button>
+              <button
+                type="button"
+                className="scrinium-search-replace-toggle"
+                onClick={() => setFileSearchReplaceOpen((open) => !open)}
+                style={{
+                  ...styles.searchToggle,
+                  ...(fileSearchReplaceOpen ? styles.searchToggleActive : {}),
+                }}
+                title="Toggle Replace"
+                aria-label="Toggle Replace"
+                aria-pressed={fileSearchReplaceOpen}
+              >
+                ⇄
+              </button>
+            </div>
+            {fileSearchReplaceOpen && (
+              <div className="scrinium-replace-row" style={styles.searchBar}>
+                <input
+                  className="scrinium-replace-input"
+                  value={fileSearchReplacement}
+                  onChange={(e) => {
+                    setFileSearchReplacement(e.target.value);
+                    setFileSearchReplaceResult(null);
+                  }}
+                  placeholder="Replace with..."
+                  aria-label="Replace with"
+                  style={styles.searchInput}
+                />
+                <button
+                  type="button"
+                  className="scrinium-replace-all"
+                  onClick={() => void handleReplaceAll()}
+                  disabled={
+                    fileSearchReplaceBusy ||
+                    fileSearchQuery.length === 0 ||
+                    fileSearchLoading
+                  }
+                  style={{
+                    ...styles.replaceButton,
+                    opacity:
+                      fileSearchReplaceBusy ||
+                      fileSearchQuery.length === 0 ||
+                      fileSearchLoading
+                        ? 0.55
+                        : 1,
+                    cursor:
+                      fileSearchReplaceBusy ||
+                      fileSearchQuery.length === 0 ||
+                      fileSearchLoading
+                        ? "default"
+                        : "pointer",
+                  }}
+                  title="Replace all matches through the governance write pipeline"
+                >
+                  {fileSearchReplaceBusy ? "Replacing…" : "Replace All"}
+                </button>
+              </div>
+            )}
+            <div className="scrinium-search-filters" style={styles.searchFilters}>
+              <input
+                className="scrinium-search-include"
+                value={fileSearchIncludeGlobs}
+                onChange={(e) => {
+                  setFileSearchIncludeGlobs(e.target.value);
+                  markSearchCriteriaChanged();
+                }}
+                placeholder="include: src/**, *.ts"
+                aria-label="Files to include globs"
+                style={styles.searchFilterInput}
+              />
+              <input
+                className="scrinium-search-exclude"
+                value={fileSearchExcludeGlobs}
+                onChange={(e) => {
+                  setFileSearchExcludeGlobs(e.target.value);
+                  markSearchCriteriaChanged();
+                }}
+                placeholder="exclude: tests/**, *.md"
+                aria-label="Files to exclude globs"
+                style={styles.searchFilterInput}
+              />
             </div>
             <div
               className="scrinium-search-summary"
@@ -1784,47 +2291,100 @@ export default function App() {
                 {fileSearchError}
               </div>
             )}
+            {fileSearchReplaceError && (
+              <div className="scrinium-replace-error" style={styles.searchError}>
+                {fileSearchReplaceError}
+              </div>
+            )}
+            {fileSearchReplaceResult && (
+              <div className="scrinium-replace-summary" style={styles.replaceSummary}>
+                <div style={{ fontWeight: 600 }}>
+                  Replaced {fileSearchReplaceResult.totalReplacements} occurrence
+                  {fileSearchReplaceResult.totalReplacements === 1 ? "" : "s"} in{" "}
+                  {fileSearchReplaceResult.replacedFiles} file
+                  {fileSearchReplaceResult.replacedFiles === 1 ? "" : "s"}.
+                </div>
+                {fileSearchReplaceResult.blockedFiles > 0 && (
+                  <div style={{ color: "var(--ide-danger)", marginTop: 3 }}>
+                    {fileSearchReplaceResult.blockedFiles} file
+                    {fileSearchReplaceResult.blockedFiles === 1 ? "" : "s"}{" "}
+                    blocked by governance.
+                  </div>
+                )}
+                {fileSearchReplaceResult.files
+                  .filter((file) => !file.allowed)
+                  .map((file) => (
+                    <div
+                      key={file.path}
+                      className="scrinium-replace-blocked"
+                      style={styles.replaceBlockedRow}
+                    >
+                      {file.path}: {file.decision.toUpperCase()}
+                      {file.ruleIds.length > 0
+                        ? ` [${file.ruleIds.join(", ")}]`
+                        : ""}
+                      {file.reason ? ` — ${file.reason}` : ""}
+                    </div>
+                  ))}
+              </div>
+            )}
             {fileSearchResponse &&
               fileSearchResponse.results.length > 0 && (
                 <div className="scrinium-search-results" style={styles.searchResults}>
-                  {fileSearchResponse.results.map((file) => (
-                    <div key={file.path} style={styles.searchFileGroup}>
-                      <button
-                        type="button"
-                        className="scrinium-search-file"
-                        onClick={() => void openFile(file.path)}
-                        style={styles.searchFileHeader}
-                        title={file.path}
-                      >
-                        <span style={styles.searchFilePath}>{file.path}</span>
-                        <span style={styles.searchFileCount}>
-                          {file.matches.length}
-                        </span>
-                      </button>
-                      {file.matches.map((match, index) => (
+                  {fileSearchResponse.results.map((file) => {
+                    const collapsed = collapsedSearchPaths.has(file.path);
+                    return (
+                      <div key={file.path} style={styles.searchFileGroup}>
                         <button
-                          key={`${file.path}:${match.line}:${match.column}:${index}`}
                           type="button"
-                          className="scrinium-search-match"
-                          onClick={() =>
-                            void openFile(file.path, {
-                              line: match.line,
-                              column: match.column,
-                            })
-                          }
-                          style={styles.searchMatchItem}
-                          title={`${file.path}:${match.line}:${match.column} — ${match.preview}`}
+                          className="scrinium-search-file"
+                          onClick={() => toggleSearchFileCollapsed(file.path)}
+                          onDoubleClick={() => void openFile(file.path)}
+                          aria-expanded={!collapsed}
+                          style={styles.searchFileHeader}
+                          title={`${file.path} — click to ${collapsed ? "expand" : "collapse"}, double-click to open`}
                         >
-                          <span style={styles.searchMatchLocation}>
-                            {match.line}:{match.column}
+                          <span style={styles.searchFilePath}>{file.path}</span>
+                          <span style={styles.searchFileCount}>
+                            {file.matches.length}
                           </span>
-                          <span style={styles.searchMatchPreview}>
-                            {match.preview}
+                          <span
+                            aria-hidden="true"
+                            style={styles.searchCollapseArrow}
+                          >
+                            {collapsed ? "▸" : "▾"}
                           </span>
                         </button>
-                      ))}
-                    </div>
-                  ))}
+                        {!collapsed &&
+                          file.matches.map((match, index) => (
+                            <button
+                              key={`${file.path}:${match.line}:${match.column}:${index}`}
+                              type="button"
+                              className="scrinium-search-match"
+                              onClick={() =>
+                                void openFile(file.path, {
+                                  line: match.line,
+                                  column: match.column,
+                                })
+                              }
+                              style={styles.searchMatchItem}
+                              title={`${file.path}:${match.line}:${match.column} — ${match.preview}`}
+                            >
+                              <span style={styles.searchMatchLocation}>
+                                {match.line}:{match.column}
+                              </span>
+                              <span style={styles.searchMatchPreview}>
+                                {renderSearchPreview(
+                                  match.preview,
+                                  match.highlightStart,
+                                  match.highlightEnd
+                                )}
+                              </span>
+                            </button>
+                          ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             {fileSearchResponse?.truncated && (
@@ -1850,9 +2410,31 @@ export default function App() {
                 AUDIT-001 block · AUDIT-014/020/021 approval
               </div>
             </div>
+            <div style={styles.ruleCard}>
+              <div style={styles.ruleTitle}>Policy File</div>
+              <div style={styles.ruleMeta} title={workspaceInfo?.policyPath ?? ""}>
+                {workspaceInfo?.policyPath
+                  ? "anchor.policy.toml"
+                  : "No anchor.policy.toml — default Layer-1 policy applies"}
+              </div>
+              <button
+                type="button"
+                className="scrinium-open-policy"
+                onClick={openPolicyFile}
+                style={{ ...styles.btnPrimary, width: "100%", marginTop: 8 }}
+              >
+                {pendingPolicyLabel}
+              </button>
+              <div style={styles.ruleMeta}>
+                Saved policy edits take effect immediately for later checks.
+              </div>
+            </div>
 
             {pendingApproval && (
-              <div style={styles.approvalCard}>
+              <div
+                className="scrinium-approval-card"
+                style={styles.approvalCard}
+              >
                 <div style={{ fontWeight: 700, color: "var(--ide-warn)", fontSize: 11 }}>
                   APPROVAL REQUIRED
                 </div>
@@ -1865,6 +2447,15 @@ export default function App() {
                 </div>
                 <button
                   type="button"
+                  className="scrinium-approval-review"
+                  onClick={() => setApprovalReviewOpen(true)}
+                  style={{ ...styles.btnReject, marginTop: 8 }}
+                >
+                  Review Approval…
+                </button>
+                <button
+                  type="button"
+                  className="scrinium-approval-approve"
                   onClick={() => void approvePending()}
                   style={styles.btnApprove}
                 >
@@ -1872,7 +2463,11 @@ export default function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setPendingApproval(null)}
+                  className="scrinium-approval-reject"
+                  onClick={() => {
+                    setPendingApproval(null);
+                    setApprovalReviewOpen(false);
+                  }}
                   style={styles.btnReject}
                 >
                   Cancel
@@ -1880,9 +2475,46 @@ export default function App() {
               </div>
             )}
 
-            <div style={{ marginTop: 12, fontSize: 10, color: "var(--ide-muted)", letterSpacing: "0.08em" }}>
-              RECENT VERDICTS
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                marginTop: 12,
+                fontSize: 10,
+                color: "var(--ide-muted)",
+                letterSpacing: "0.08em",
+              }}
+            >
+              <span>RECENT VERDICTS</span>
+              <span style={{ marginLeft: "auto", display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="scrinium-audit-export"
+                  onClick={() => void handleExportAudit()}
+                  disabled={auditBusy !== null}
+                  style={styles.auditAction}
+                  title="Export audit history to a JSON file"
+                >
+                  {auditBusy === "export" ? "…" : "Export"}
+                </button>
+                <button
+                  type="button"
+                  className="scrinium-audit-clear"
+                  onClick={() => void handleClearAudit()}
+                  disabled={auditBusy !== null}
+                  style={styles.auditAction}
+                  title="Clear persisted audit history"
+                >
+                  {auditBusy === "clear" ? "…" : "Clear"}
+                </button>
+              </span>
             </div>
+            {auditNotice && (
+              <div className="scrinium-audit-notice" style={styles.auditNotice}>
+                {auditNotice}
+              </div>
+            )}
             <div style={styles.verdictsList}>
               {auditLog.length === 0 ? (
                 <span style={{ fontSize: 11, color: "var(--ide-faint)" }}>
@@ -1890,7 +2522,13 @@ export default function App() {
                 </span>
               ) : (
                 auditLog.map((entry, idx) => (
-                  <div key={idx} style={styles.verdictRow}>
+                  <div
+                    key={idx}
+                    className="scrinium-audit-row"
+                    data-decision={entry.decision}
+                    data-path={entry.path}
+                    style={styles.verdictRow}
+                  >
                     <span style={{ color: "var(--ide-faint)", fontSize: 10 }}>
                       {entry.time}
                     </span>{" "}
@@ -1956,6 +2594,42 @@ export default function App() {
               >
                 Switch Workspace...
               </button>
+              {recentWorkspaces.length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <div style={styles.settingsSubTitle}>RECENT WORKSPACES</div>
+                  <div style={styles.recentList}>
+                    {recentWorkspaces.map((path) => {
+                      const current =
+                        normalizeRelPath(path).toLowerCase() ===
+                        normalizeRelPath(workspaceInfo?.root ?? "").toLowerCase();
+                      return (
+                        <button
+                          key={path}
+                          type="button"
+                          className="scrinium-settings-recent"
+                          title={path}
+                          disabled={current}
+                          onClick={() => {
+                            setWorkspacePromptValue(path);
+                            setWorkspacePromptError(null);
+                            setWorkspacePromptOpen(true);
+                          }}
+                          style={{
+                            ...styles.recentItem,
+                            opacity: current ? 0.55 : 1,
+                            cursor: current ? "default" : "pointer",
+                          }}
+                        >
+                          <span style={styles.recentName}>
+                            {workspaceBaseName(path)}
+                          </span>
+                          <span style={styles.recentPath}>{path}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div style={styles.settingsDivider} />
@@ -1964,16 +2638,17 @@ export default function App() {
               <div style={styles.settingsTitle}>Scrinium Policy</div>
               <div style={styles.settingsDesc}>
                 anchor.policy.toml governs Layer-1 and Layer-2 write guards.
+                Open it in the editor to change protected patterns, delete
+                ratio, or audit sidecar settings; saves run through governance.
               </div>
-              {workspaceInfo?.policyPath ? (
-                <button
-                  type="button"
-                  onClick={() => void openFile("anchor.policy.toml")}
-                  style={styles.btnPrimary}
-                >
-                  Open anchor.policy.toml
-                </button>
-              ) : (
+              <button
+                type="button"
+                onClick={openPolicyFile}
+                style={styles.btnPrimary}
+              >
+                {pendingPolicyLabel}
+              </button>
+              {!workspaceInfo?.policyPath && (
                 <div style={styles.settingsFoot}>
                   No anchor.policy.toml in this workspace — default Layer-1
                   policy applies.
@@ -2220,6 +2895,15 @@ export default function App() {
               </p>
               <button
                 type="button"
+                className="scrinium-approval-banner-review"
+                onClick={() => setApprovalReviewOpen(true)}
+                style={styles.btnGhostSmall}
+              >
+                Review…
+              </button>
+              <button
+                type="button"
+                className="scrinium-approval-inline-approve"
                 onClick={() => void approvePending()}
                 style={styles.btnApproveInline}
               >
@@ -2227,7 +2911,11 @@ export default function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setPendingApproval(null)}
+                className="scrinium-approval-inline-dismiss"
+                onClick={() => {
+                  setPendingApproval(null);
+                  setApprovalReviewOpen(false);
+                }}
                 style={styles.btnGhostSmall}
               >
                 Dismiss
@@ -2698,6 +3386,48 @@ export default function App() {
                 </code>
               </div>
             )}
+            {recentWorkspaces.length > 0 && (
+              <div
+                className="scrinium-recent-workspaces"
+                style={styles.recentListBox}
+              >
+                <div style={styles.settingsSubTitle}>RECENT WORKSPACES</div>
+                <div style={styles.recentList}>
+                  {recentWorkspaces.map((path) => {
+                    const current =
+                      normalizeRelPath(path).toLowerCase() ===
+                      normalizeRelPath(workspaceInfo?.root ?? "").toLowerCase();
+                    return (
+                      <button
+                        key={path}
+                        type="button"
+                        className="scrinium-recent-workspace"
+                        disabled={current || workspacePromptBusy}
+                        title={path}
+                        onClick={() => {
+                          setWorkspacePromptValue(path);
+                          void requestWorkspaceSwitch(path);
+                        }}
+                        style={{
+                          ...styles.recentItem,
+                          opacity: current ? 0.55 : 1,
+                          cursor:
+                            current || workspacePromptBusy
+                              ? "default"
+                              : "pointer",
+                        }}
+                      >
+                        <span style={styles.recentName}>
+                          {workspaceBaseName(path)}
+                          {current ? " (current)" : ""}
+                        </span>
+                        <span style={styles.recentPath}>{path}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {workspacePromptError && (
               <div style={styles.modalError} role="alert">
                 {workspacePromptError}
@@ -2857,6 +3587,114 @@ export default function App() {
                 }}
               >
                 Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===================== Approval Review ===================== */}
+      {approvalReviewOpen && pendingApproval && (
+        <div
+          style={styles.modalBackdrop}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              setApprovalReviewOpen(false);
+            }
+          }}
+        >
+          <div
+            className="scrinium-approval-dialog"
+            style={{
+              ...styles.modalPanel,
+              width: "min(580px, calc(100vw - 32px))",
+            }}
+            role="dialog"
+            aria-modal="true"
+            aria-label="Approval Review"
+          >
+            <div style={styles.modalTitle}>Approval Review</div>
+            <div style={styles.modalText}>
+              Layer-2 requires scoped approval before this write can proceed.
+              Confirm the exact file, rule ids, and content hash below.
+            </div>
+            <div style={styles.approvalReviewGrid}>
+              <div style={styles.approvalReviewRow}>
+                <span style={styles.approvalReviewLabel}>File</span>
+                <code style={styles.inlineCode}>{pendingApproval.path}</code>
+              </div>
+              <div style={styles.approvalReviewRow}>
+                <span style={styles.approvalReviewLabel}>Rules</span>
+                <code style={styles.inlineCode}>
+                  {pendingApproval.ruleIds.length > 0
+                    ? pendingApproval.ruleIds.join(", ")
+                    : "—"}
+                </code>
+              </div>
+              <div style={styles.approvalReviewRow}>
+                <span style={styles.approvalReviewLabel}>Reason</span>
+                <span style={{ fontSize: 11, color: "var(--ide-text-soft)" }}>
+                  {pendingApproval.reason}
+                </span>
+              </div>
+              <div style={styles.approvalReviewRow}>
+                <span style={styles.approvalReviewLabel}>Content SHA-256</span>
+                <code
+                  style={{
+                    ...styles.inlineCode,
+                    wordBreak: "break-all",
+                    fontSize: 9.5,
+                  }}
+                >
+                  {pendingApproval.sha256}
+                </code>
+              </div>
+              <div style={styles.approvalReviewRow}>
+                <span style={styles.approvalReviewLabel}>Review time</span>
+                <span style={{ fontSize: 11, color: "var(--ide-text-soft)" }}>
+                  {new Date(pendingApproval.timestamp).toLocaleString()}
+                </span>
+              </div>
+            </div>
+            {pendingApprovalTab ? (
+              <pre
+                className="scrinium-approval-preview"
+                style={styles.approvalPreview}
+              >
+                {pendingApprovalTab.content.length > 4000
+                  ? `${pendingApprovalTab.content.slice(0, 4000)}\n…`
+                  : pendingApprovalTab.content}
+              </pre>
+            ) : (
+              <div style={styles.modalError}>
+                The related text buffer is no longer open. Dismiss this
+                approval and save the file again to request a fresh review.
+              </div>
+            )}
+            <div style={styles.modalHint}>
+              Approval is bound to (relPath, contentSha256, ruleIds). Editing
+              the buffer changes the hash and requires another review.
+            </div>
+            <div style={styles.modalActions}>
+              <button
+                type="button"
+                onClick={() => setApprovalReviewOpen(false)}
+                style={styles.btnGhostSmall}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="scrinium-approval-dialog-approve"
+                onClick={() => void approvePending()}
+                disabled={!pendingApprovalTab}
+                style={{
+                  ...styles.btnPrimary,
+                  opacity: pendingApprovalTab ? 1 : 0.5,
+                  cursor: pendingApprovalTab ? "pointer" : "default",
+                }}
+              >
+                Approve &amp; Write
               </button>
             </div>
           </div>
@@ -3132,7 +3970,8 @@ const styles: Record<string, React.CSSProperties> = {
     padding: "2px 8px",
     margin: "0 4px",
     borderRadius: 3,
-    border: "1px solid",
+    borderWidth: 1,
+    borderStyle: "solid",
     whiteSpace: "nowrap",
   },
   tab: {
@@ -3141,7 +3980,9 @@ const styles: Record<string, React.CSSProperties> = {
     gap: 6,
     padding: "0 10px",
     fontSize: 12,
-    borderTop: "2px solid transparent",
+    borderTopWidth: 2,
+    borderTopStyle: "solid",
+    borderTopColor: "transparent",
     borderRight: "1px solid var(--ide-border)",
     cursor: "pointer",
     whiteSpace: "nowrap",
@@ -3479,7 +4320,9 @@ const styles: Record<string, React.CSSProperties> = {
     width: "100%",
     padding: "7px 8px",
     background: "var(--ide-card-bg)",
-    border: "1px solid var(--ide-border)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--ide-border)",
     borderRadius: 5,
     cursor: "pointer",
     textAlign: "left",
@@ -3677,7 +4520,9 @@ const styles: Record<string, React.CSSProperties> = {
     flexShrink: 0,
     padding: 0,
     background: "var(--ide-btn-bg)",
-    border: "1px solid var(--ide-border-strong)",
+    borderWidth: 1,
+    borderStyle: "solid",
+    borderColor: "var(--ide-border-strong)",
     borderRadius: 4,
     color: "var(--ide-muted)",
     fontSize: 10,
@@ -3786,6 +4631,169 @@ const styles: Record<string, React.CSSProperties> = {
     fontSize: 10,
     color: "var(--ide-muted)",
     lineHeight: 1.4,
+  },
+  searchHighlight: {
+    background: "var(--ide-warn-bg)",
+    color: "var(--ide-warn)",
+    borderRadius: 2,
+    padding: "0 1px",
+  },
+  replaceButton: {
+    height: 26,
+    padding: "0 8px",
+    flexShrink: 0,
+    background: "var(--ide-accent)",
+    border: "1px solid var(--ide-accent)",
+    borderRadius: 4,
+    color: "var(--ide-accent-fg)",
+    fontSize: 10,
+    fontWeight: 600,
+    cursor: "pointer",
+    whiteSpace: "nowrap",
+  },
+  searchFilters: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    marginBottom: 8,
+  },
+  searchFilterInput: {
+    width: "100%",
+    height: 24,
+    padding: "0 8px",
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-input-border)",
+    borderRadius: 4,
+    color: "var(--ide-text-soft)",
+    fontSize: 10,
+    outline: "none",
+    boxSizing: "border-box",
+  },
+  replaceSummary: {
+    marginBottom: 8,
+    padding: "6px 8px",
+    borderRadius: 4,
+    background: "var(--ide-card-bg)",
+    border: "1px solid var(--ide-border)",
+    color: "var(--ide-text-soft)",
+    fontSize: 10,
+    lineHeight: 1.45,
+  },
+  replaceBlockedRow: {
+    marginTop: 4,
+    color: "var(--ide-danger)",
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 9.5,
+    wordBreak: "break-word",
+  },
+  searchCollapseArrow: {
+    flexShrink: 0,
+    fontSize: 9,
+    color: "var(--ide-muted)",
+  },
+  auditAction: {
+    height: 20,
+    padding: "0 6px",
+    background: "var(--ide-btn-bg)",
+    border: "1px solid var(--ide-border-strong)",
+    borderRadius: 3,
+    color: "var(--ide-text-soft)",
+    fontSize: 9,
+    cursor: "pointer",
+    letterSpacing: 0,
+  },
+  auditNotice: {
+    marginTop: 6,
+    fontSize: 9.5,
+    lineHeight: 1.4,
+    color: "var(--ide-muted)",
+    wordBreak: "break-word",
+  },
+  settingsSubTitle: {
+    fontSize: 9,
+    fontWeight: 700,
+    letterSpacing: "0.09em",
+    color: "var(--ide-muted)",
+    marginBottom: 5,
+  },
+  recentList: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+  },
+  recentListBox: {
+    padding: "8px 9px",
+    borderRadius: 5,
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-border)",
+    maxHeight: 180,
+    overflowY: "auto",
+  },
+  recentItem: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "flex-start",
+    gap: 1,
+    width: "100%",
+    padding: "5px 7px",
+    background: "var(--ide-card-bg)",
+    border: "1px solid var(--ide-border)",
+    borderRadius: 4,
+    color: "var(--ide-text)",
+    textAlign: "left",
+    font: "inherit",
+  },
+  recentName: {
+    fontSize: 10.5,
+    fontWeight: 600,
+    color: "var(--ide-text-strong)",
+  },
+  recentPath: {
+    width: "100%",
+    overflow: "hidden",
+    textOverflow: "ellipsis",
+    whiteSpace: "nowrap",
+    fontSize: 9,
+    color: "var(--ide-muted)",
+    fontFamily: "'JetBrains Mono', monospace",
+  },
+  approvalReviewGrid: {
+    display: "flex",
+    flexDirection: "column",
+    gap: 5,
+    padding: "8px 9px",
+    borderRadius: 5,
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-border)",
+  },
+  approvalReviewRow: {
+    display: "flex",
+    alignItems: "baseline",
+    gap: 8,
+  },
+  approvalReviewLabel: {
+    width: 96,
+    flexShrink: 0,
+    fontSize: 9.5,
+    fontWeight: 600,
+    letterSpacing: "0.04em",
+    color: "var(--ide-muted)",
+    textTransform: "uppercase",
+  },
+  approvalPreview: {
+    margin: 0,
+    padding: "8px 9px",
+    maxHeight: 160,
+    overflow: "auto",
+    borderRadius: 5,
+    background: "var(--ide-bg)",
+    border: "1px solid var(--ide-border)",
+    color: "var(--ide-text-soft)",
+    fontFamily: "'JetBrains Mono', monospace",
+    fontSize: 10,
+    lineHeight: 1.5,
+    whiteSpace: "pre-wrap",
+    wordBreak: "break-word",
   },
   workspaceBanner: {
     width: "100%",

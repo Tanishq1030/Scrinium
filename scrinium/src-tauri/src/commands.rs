@@ -1,6 +1,7 @@
 use crate::policy::{AuditSidecarConfig, Policy};
 use crate::{AppState, WorkspaceInfo, WorkspaceRuntime};
 use anyhow::Result;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -118,6 +119,76 @@ pub async fn open_workspace(
     Ok(next.info())
 }
 
+/// Return recent workspaces (newest first) that still exist on disk.
+#[tauri::command]
+pub async fn get_recent_workspaces(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(crate::load_persisted_recent_workspaces(&state.config_path))
+}
+
+/// Load the saved open-tab session for the active workspace.
+#[tauri::command]
+pub async fn get_session_state(
+    state: State<'_, AppState>,
+) -> Result<crate::SessionState, String> {
+    let root = state.snapshot_workspace()?.root;
+    Ok(crate::load_persisted_session(&state.config_path, &root))
+}
+
+/// Persist the open-tab session for the active workspace (paths only).
+#[tauri::command]
+pub async fn save_session_state(
+    state: State<'_, AppState>,
+    open_tabs: Vec<String>,
+    active_tab: Option<String>,
+) -> Result<(), String> {
+    let root = state.snapshot_workspace()?.root;
+    crate::save_persisted_session(
+        &state.config_path,
+        &root,
+        &crate::SessionState {
+            open_tabs,
+            active_tab,
+        },
+    )
+}
+
+/// Return the persisted governance audit trail for the active workspace.
+#[tauri::command]
+pub async fn get_audit_history(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::AuditHistoryEntry>, String> {
+    let root = state.snapshot_workspace()?.root;
+    Ok(crate::load_audit_history(&state.config_path, &root))
+}
+
+/// Append one governance event to the persisted audit trail.
+#[tauri::command]
+pub async fn append_audit_history(
+    state: State<'_, AppState>,
+    entry: crate::AuditHistoryEntry,
+) -> Result<Vec<crate::AuditHistoryEntry>, String> {
+    let root = state.snapshot_workspace()?.root;
+    crate::append_audit_history(&state.config_path, &root, entry)
+}
+
+/// Clear the persisted audit trail for the active workspace.
+#[tauri::command]
+pub async fn clear_audit_history(state: State<'_, AppState>) -> Result<(), String> {
+    let root = state.snapshot_workspace()?.root;
+    crate::clear_audit_history(&state.config_path, &root)
+}
+
+/// Export the supplied audit entries to a JSON file and return its path.
+#[tauri::command]
+pub async fn export_audit_history(
+    state: State<'_, AppState>,
+    entries: Vec<crate::AuditHistoryEntry>,
+) -> Result<String, String> {
+    // Snapshot the workspace so switching mid-export cannot change config state.
+    let _workspace = state.snapshot_workspace()?;
+    crate::export_audit_history(&state.config_path, &entries)
+}
+
 /// Orchestrated write: Layer-1 policy → Layer-2 audit sidecar → disk write.
 ///
 /// The workspace snapshot (root + policy + resource directory) is cloned under
@@ -131,13 +202,39 @@ pub async fn write_workspace_file(
     create_only: Option<bool>,
 ) -> Result<WriteVerdict, String> {
     let workspace = state.snapshot_workspace()?;
-    write_workspace_file_impl(
+    let verdict = write_workspace_file_impl(
         &workspace,
         &rel_path,
         &content,
         approval,
         create_only.unwrap_or(false),
-    )
+    )?;
+
+    // Editing the policy file takes effect immediately for subsequent checks.
+    if verdict.allowed && is_policy_file_path(&rel_path) {
+        reload_workspace_policy(&state, &workspace.root);
+    }
+
+    Ok(verdict)
+}
+
+fn is_policy_file_path(rel_path: &str) -> bool {
+    let mut normalized = rel_path.trim().replace('\\', "/");
+    while let Some(rest) = normalized.strip_prefix("./") {
+        normalized = rest.to_string();
+    }
+    normalized == "anchor.policy.toml"
+}
+
+/// Reload `anchor.policy.toml` off-lock, then swap it into the active workspace
+/// only if the user has not switched to a different root meanwhile.
+fn reload_workspace_policy(state: &AppState, workspace_root: &Path) {
+    let policy = Policy::load_or_default(&workspace_root.join("anchor.policy.toml"));
+    if let Ok(mut active) = state.workspace.lock() {
+        if active.root == workspace_root {
+            active.policy = policy;
+        }
+    }
 }
 
 fn write_workspace_file_impl(
@@ -576,6 +673,21 @@ const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEARCH_MATCHES: usize = 200;
 const MAX_SEARCH_PREVIEW_CHARS: usize = 240;
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchOptions {
+    #[serde(default)]
+    pub case_sensitive: bool,
+    #[serde(default)]
+    pub whole_word: bool,
+    #[serde(default)]
+    pub use_regex: bool,
+    #[serde(default)]
+    pub include_globs: Vec<String>,
+    #[serde(default)]
+    pub exclude_globs: Vec<String>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchMatch {
@@ -586,6 +698,9 @@ pub struct SearchMatch {
     pub column: usize,
     /// Trimmed line preview, truncated for display in the sidebar.
     pub preview: String,
+    /// UTF-16 offsets of the matched text inside `preview` (for highlighting).
+    pub highlight_start: Option<usize>,
+    pub highlight_end: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -600,6 +715,28 @@ pub struct SearchFileResult {
 pub struct SearchResponse {
     pub results: Vec<SearchFileResult>,
     pub truncated: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceFileResult {
+    pub path: String,
+    pub replacements: usize,
+    pub allowed: bool,
+    pub layer: String,
+    pub decision: String,
+    pub rule_ids: Vec<String>,
+    pub reason: Option<String>,
+    pub warning: Option<String>,
+}
+
+#[derive(Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplaceResponse {
+    pub files: Vec<ReplaceFileResult>,
+    pub replaced_files: usize,
+    pub total_replacements: usize,
+    pub blocked_files: usize,
 }
 
 fn build_workspace_tree(root: &Path, dir: &Path, depth: usize) -> Vec<FileNode> {
@@ -639,16 +776,18 @@ fn build_workspace_tree(root: &Path, dir: &Path, depth: usize) -> Vec<FileNode> 
             if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
                 continue;
             }
+            // `None` means the folder has not been expanded yet and its
+            // children must be fetched lazily through `list_workspace_folder`.
             let children = if depth >= MAX_TREE_DEPTH {
-                Vec::new()
+                None
             } else {
-                build_workspace_tree(root, &full_path, depth + 1)
+                Some(build_workspace_tree(root, &full_path, depth + 1))
             };
             nodes.push(FileNode {
                 name,
                 path: rel_path,
                 node_type: "folder".into(),
-                children: Some(children),
+                children,
                 expanded: Some(false),
             });
         } else if file_type.is_file() {
@@ -671,6 +810,103 @@ pub async fn list_workspace_files(state: State<'_, AppState>) -> Result<Vec<File
     Ok(build_workspace_tree(&root, &root, 0))
 }
 
+/// List the direct children of one workspace folder that was not expanded by
+/// the initial depth-limited tree scan. Folders returned here are always
+/// unloaded (`children: None`) so arbitrarily deep trees expand on demand.
+fn list_workspace_folder_impl(root: &Path, rel_path: &str) -> Result<Vec<FileNode>, String> {
+    let normalized = rel_path.trim().replace('\\', "/");
+    let normalized = normalized.trim_matches('/');
+    if normalized.is_empty() || normalized == "." {
+        return Ok(build_workspace_tree(root, root, 0));
+    }
+    if !is_safe_relative_path(normalized) {
+        return Err(format!("Path traversal attempt blocked: {rel_path}"));
+    }
+
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize workspace root: {e}"))?;
+    let candidate = root.join(normalized);
+    let metadata = fs::symlink_metadata(&candidate)
+        .map_err(|_| format!("Folder not found: {normalized}"))?;
+    if metadata.file_type().is_symlink() {
+        return Err(format!("Symlinks are not managed by Scrinium: {normalized}"));
+    }
+    let canonical_dir = candidate
+        .canonicalize()
+        .map_err(|e| format!("Failed to resolve folder {normalized}: {e}"))?;
+    if canonical_dir == canonical_root || !canonical_dir.starts_with(&canonical_root) {
+        return Err(format!("Path traversal attempt blocked: {normalized}"));
+    }
+    if !canonical_dir.is_dir() {
+        return Err(format!("Not a folder: {normalized}"));
+    }
+
+    // Read from the caller-rooted path so returned paths strip cleanly against
+    // `root` (canonicalize may add a Windows verbatim prefix).
+    let display_dir = root.join(normalized);
+    let mut entries: Vec<_> = fs::read_dir(&display_dir)
+        .map_err(|e| format!("Failed to read folder {normalized}: {e}"))?
+        .filter_map(|entry| entry.ok())
+        .collect();
+    entries.sort_by(|a, b| {
+        let a_is_dir = a.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let b_is_dir = b.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        b_is_dir.cmp(&a_is_dir).then_with(|| {
+            a.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .cmp(&b.file_name().to_string_lossy().to_lowercase())
+        })
+    });
+
+    let mut nodes = Vec::new();
+    for entry in entries {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let full_path = entry.path();
+        let Ok(rel) = full_path.strip_prefix(root) else {
+            continue;
+        };
+        let rel_path = rel.to_string_lossy().replace('\\', "/");
+        if file_type.is_dir() {
+            if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
+                continue;
+            }
+            nodes.push(FileNode {
+                name,
+                path: rel_path,
+                node_type: "folder".into(),
+                children: None,
+                expanded: Some(false),
+            });
+        } else if file_type.is_file() {
+            nodes.push(FileNode {
+                name,
+                path: rel_path,
+                node_type: "file".into(),
+                children: None,
+                expanded: None,
+            });
+        }
+    }
+    Ok(nodes)
+}
+
+#[tauri::command]
+pub async fn list_workspace_folder(
+    state: State<'_, AppState>,
+    rel_path: String,
+) -> Result<Vec<FileNode>, String> {
+    let workspace = state.snapshot_workspace()?;
+    list_workspace_folder_impl(&workspace.root, &rel_path)
+}
+
 /* ------------------------------------------------------------------ */
 /* Content search                                                     */
 /* ------------------------------------------------------------------ */
@@ -686,20 +922,251 @@ fn preview_line(line: &str) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_workspace_dir(
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn is_whole_word_match(text: &str, start: usize, end: usize) -> bool {
+    let before = text[..start].chars().next_back();
+    let after = text[end..].chars().next();
+    !before.is_some_and(is_word_char) && !after.is_some_and(is_word_char)
+}
+
+/// Split user-entered glob lists on commas, semicolons, or newlines while
+/// leaving brace alternations such as `*.{ts,tsx}` intact.
+fn split_glob_list(raw: &[String]) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for entry in raw {
+        let mut current = String::new();
+        let mut depth = 0usize;
+        for ch in entry.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    current.push(ch);
+                }
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    current.push(ch);
+                }
+                ',' | ';' | '\n' | '\r' if depth == 0 => {
+                    if !current.trim().is_empty() {
+                        patterns.push(current.trim().to_string());
+                    }
+                    current.clear();
+                }
+                _ => current.push(ch),
+            }
+        }
+        if !current.trim().is_empty() {
+            patterns.push(current.trim().to_string());
+        }
+    }
+    patterns
+}
+
+fn glob_to_regex_source(pattern: &str) -> String {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    i += 2;
+                    if i < chars.len() && chars[i] == '/' {
+                        out.push_str("(?:.*/)?");
+                        i += 1;
+                    } else {
+                        out.push_str(".*");
+                    }
+                    continue;
+                }
+                out.push_str("[^/]*");
+            }
+            '?' => out.push_str("[^/]"),
+            '{' => {
+                if let Some(close) = chars[i + 1..].iter().position(|&c| c == '}') {
+                    let close_index = i + 1 + close;
+                    let inner: String = chars[i + 1..close_index].iter().collect();
+                    out.push_str("(?:");
+                    for (index, alternative) in inner.split(',').enumerate() {
+                        if index > 0 {
+                            out.push('|');
+                        }
+                        out.push_str(&regex::escape(alternative));
+                    }
+                    out.push(')');
+                    i = close_index;
+                } else {
+                    out.push_str("\\{");
+                }
+            }
+            other => out.push_str(&regex::escape(&other.to_string())),
+        }
+        i += 1;
+    }
+    out.push('$');
+    out
+}
+
+struct GlobFilter {
+    include: Vec<(Regex, bool)>,
+    exclude: Vec<(Regex, bool)>,
+}
+
+impl GlobFilter {
+    fn compile(
+        raw_patterns: &[String],
+    ) -> Result<Vec<(Regex, bool)>, String> {
+        let mut compiled = Vec::new();
+        for raw in split_glob_list(raw_patterns) {
+            let normalized = raw.replace('\\', "/");
+            let normalized = normalized.trim_start_matches('/');
+            let normalized = normalized.strip_prefix("./").unwrap_or(normalized);
+            if normalized.is_empty() {
+                continue;
+            }
+            let match_basename = !normalized.contains('/');
+            let source = glob_to_regex_source(normalized);
+            let regex = RegexBuilder::new(&source)
+                .case_insensitive(true)
+                .build()
+                .map_err(|e| format!("Invalid glob pattern `{normalized}`: {e}"))?;
+            compiled.push((regex, match_basename));
+        }
+        Ok(compiled)
+    }
+
+    fn new(include: &[String], exclude: &[String]) -> Result<Self, String> {
+        Ok(Self {
+            include: Self::compile(include)?,
+            exclude: Self::compile(exclude)?,
+        })
+    }
+
+    fn matches(entries: &[(Regex, bool)], rel_path: &str) -> bool {
+        let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+        entries.iter().any(|(regex, match_basename)| {
+            if *match_basename {
+                regex.is_match(file_name)
+            } else {
+                regex.is_match(rel_path)
+            }
+        })
+    }
+
+    fn allows(&self, rel_path: &str) -> bool {
+        if !self.include.is_empty() && !Self::matches(&self.include, rel_path) {
+            return false;
+        }
+        !Self::matches(&self.exclude, rel_path)
+    }
+}
+
+struct SearchMatcher {
+    regex: Regex,
+    whole_word: bool,
+}
+
+impl SearchMatcher {
+    fn new(query: &str, options: &SearchOptions) -> Result<Self, String> {
+        let source = if options.use_regex {
+            query.to_string()
+        } else {
+            regex::escape(query)
+        };
+        let regex = RegexBuilder::new(&source)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+            .map_err(|e| format!("Invalid regular expression: {e}"))?;
+        Ok(Self {
+            regex,
+            whole_word: options.whole_word,
+        })
+    }
+
+    fn first_match<'a>(&self, line: &'a str) -> Option<regex::Match<'a>> {
+        for matched in self.regex.find_iter(line) {
+            // Zero-length regex matches cannot be revealed in the editor.
+            if matched.start() == matched.end() {
+                continue;
+            }
+            if self.whole_word
+                && !is_whole_word_match(line, matched.start(), matched.end())
+            {
+                continue;
+            }
+            return Some(matched);
+        }
+        None
+    }
+
+    fn replace_all(&self, content: &str, replacement: &str) -> (String, usize) {
+        let mut out = String::with_capacity(content.len());
+        let mut last = 0usize;
+        let mut count = 0usize;
+        for captures in self.regex.captures_iter(content) {
+            let Some(matched) = captures.get(0) else {
+                continue;
+            };
+            if matched.start() == matched.end() {
+                continue;
+            }
+            if self.whole_word
+                && !is_whole_word_match(content, matched.start(), matched.end())
+            {
+                continue;
+            }
+            if matched.start() < last {
+                continue;
+            }
+            out.push_str(&content[last..matched.start()]);
+            captures.expand(replacement, &mut out);
+            last = matched.end();
+            count += 1;
+        }
+        out.push_str(&content[last..]);
+        (out, count)
+    }
+}
+
+fn preview_with_highlight(
+    line: &str,
+    matched: Option<(usize, usize)>,
+) -> (String, Option<usize>, Option<usize>) {
+    let preview = preview_line(line);
+    let Some((match_start, match_end)) = matched else {
+        return (preview, None, None);
+    };
+    let trimmed = line.trim();
+    let trim_offset = line.len() - line.trim_start().len();
+    if match_start < trim_offset || match_end > line.len() {
+        return (preview, None, None);
+    }
+    let Some(matched_text) = trimmed.get(match_start - trim_offset..match_end - trim_offset)
+    else {
+        return (preview, None, None);
+    };
+    if matched_text.is_empty() {
+        return (preview, None, None);
+    }
+    let Some(found_at) = preview.find(matched_text) else {
+        return (preview, None, None);
+    };
+    let start = preview[..found_at].encode_utf16().count();
+    let end = start + matched_text.encode_utf16().count();
+    (preview, Some(start), Some(end))
+}
+
+/// Collect eligible text-file candidates (filters applied, sorted by path
+/// traversal order). No depth cap: search follows the whole workspace.
+fn collect_workspace_files(
     root: &Path,
     dir: &Path,
-    depth: usize,
-    needle: &str,
-    case_sensitive: bool,
-    results: &mut Vec<SearchFileResult>,
-    total: &mut usize,
-    truncated: &mut bool,
+    globs: &GlobFilter,
+    out: &mut Vec<(String, PathBuf)>,
 ) {
-    if *truncated {
-        return;
-    }
     let mut entries: Vec<_> = match fs::read_dir(dir) {
         Ok(rd) => rd.filter_map(|entry| entry.ok()).collect(),
         Err(_) => return,
@@ -712,12 +1179,8 @@ fn search_workspace_dir(
     });
 
     for entry in entries {
-        if *truncated {
-            return;
-        }
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
+        let Ok(file_type) = entry.file_type() else {
+            continue;
         };
         // Never follow symlinks while searching, matching the Explorer tree.
         if file_type.is_symlink() {
@@ -726,28 +1189,42 @@ fn search_workspace_dir(
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
         if file_type.is_dir() {
-            if depth >= MAX_TREE_DEPTH
-                || IGNORED_DIRS.contains(&name.as_str())
-                || name.starts_with('.')
-            {
+            if IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.') {
                 continue;
             }
-            search_workspace_dir(
-                root,
-                &path,
-                depth + 1,
-                needle,
-                case_sensitive,
-                results,
-                total,
-                truncated,
-            );
+            collect_workspace_files(root, &path, globs, out);
             continue;
         }
         if !file_type.is_file() {
             continue;
         }
-        let Ok(metadata) = entry.metadata() else {
+        let Ok(relative) = path.strip_prefix(root) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if globs.allows(&relative) {
+            out.push((relative, path));
+        }
+    }
+}
+
+fn search_workspace_files_impl(
+    root: &Path,
+    query: &str,
+    options: &SearchOptions,
+) -> Result<SearchResponse, String> {
+    let mut response = SearchResponse::default();
+    if query.is_empty() {
+        return Ok(response);
+    }
+    let matcher = SearchMatcher::new(query, options)?;
+    let globs = GlobFilter::new(&options.include_globs, &options.exclude_globs)?;
+    let mut files = Vec::new();
+    collect_workspace_files(root, root, &globs, &mut files);
+
+    let mut total = 0usize;
+    for (relative, path) in files {
+        let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
         if metadata.len() > MAX_SEARCH_FILE_BYTES {
@@ -763,87 +1240,154 @@ fn search_workspace_dir(
         if text.contains('\0') {
             continue;
         }
-        let relative = match path.strip_prefix(root) {
-            Ok(rel) => rel.to_string_lossy().replace('\\', "/"),
-            Err(_) => continue,
-        };
 
         let mut matches = Vec::new();
         for (index, line) in text.lines().enumerate() {
-            let haystack;
-            let haystack_ref: &str;
-            if case_sensitive {
-                haystack_ref = line;
-            } else {
-                haystack = line.to_lowercase();
-                haystack_ref = &haystack;
-            }
-            let Some(byte_index) = haystack_ref.find(needle) else {
+            let Some(matched) = matcher.first_match(line) else {
                 continue;
             };
-            let column = haystack_ref[..byte_index].encode_utf16().count() + 1;
+            let (preview, highlight_start, highlight_end) =
+                preview_with_highlight(line, Some((matched.start(), matched.end())));
             matches.push(SearchMatch {
                 line: index + 1,
-                column,
-                preview: preview_line(line),
+                column: line[..matched.start()].encode_utf16().count() + 1,
+                preview,
+                highlight_start,
+                highlight_end,
             });
-            *total += 1;
-            if *total >= MAX_SEARCH_MATCHES {
-                *truncated = true;
+            total += 1;
+            if total >= MAX_SEARCH_MATCHES {
+                response.truncated = true;
                 break;
             }
         }
         if !matches.is_empty() {
-            results.push(SearchFileResult {
+            response.results.push(SearchFileResult {
                 path: relative,
                 matches,
             });
         }
+        if response.truncated {
+            break;
+        }
     }
+    Ok(response)
 }
 
-fn search_workspace_files_impl(
-    root: &Path,
+fn replace_workspace_files_impl(
+    workspace: &WorkspaceRuntime,
     query: &str,
-    case_sensitive: bool,
-) -> SearchResponse {
+    replacement: &str,
+    options: &SearchOptions,
+) -> Result<ReplaceResponse, String> {
+    let mut response = ReplaceResponse::default();
     if query.is_empty() {
-        return SearchResponse::default();
+        return Ok(response);
     }
-    let needle = if case_sensitive {
-        query.to_string()
-    } else {
-        query.to_lowercase()
-    };
-    let mut response = SearchResponse::default();
-    let mut total = 0usize;
-    search_workspace_dir(
-        root,
-        root,
-        0,
-        &needle,
-        case_sensitive,
-        &mut response.results,
-        &mut total,
-        &mut response.truncated,
-    );
-    response
+    let matcher = SearchMatcher::new(query, options)?;
+    let globs = GlobFilter::new(&options.include_globs, &options.exclude_globs)?;
+    let root = &workspace.root;
+    let mut files = Vec::new();
+    collect_workspace_files(root, root, &globs, &mut files);
+
+    for (relative, path) in files {
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if metadata.len() > MAX_SEARCH_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        if text.contains('\0') {
+            continue;
+        }
+
+        let (next_content, replacements) = matcher.replace_all(text, replacement);
+        if replacements == 0 {
+            continue;
+        }
+        let result = match write_workspace_file_impl(
+            workspace,
+            &relative,
+            &next_content,
+            None,
+            false,
+        ) {
+            Ok(verdict) => ReplaceFileResult {
+                path: relative,
+                replacements,
+                allowed: verdict.allowed,
+                layer: verdict.layer,
+                decision: verdict.decision,
+                rule_ids: verdict.rule_ids,
+                reason: verdict.reason,
+                warning: verdict.warning,
+            },
+            Err(err) => ReplaceFileResult {
+                path: relative,
+                replacements,
+                allowed: false,
+                layer: "io".into(),
+                decision: "block".into(),
+                rule_ids: Vec::new(),
+                reason: Some(err),
+                warning: None,
+            },
+        };
+        if result.allowed {
+            response.replaced_files += 1;
+            response.total_replacements += result.replacements;
+        } else {
+            response.blocked_files += 1;
+        }
+        response.files.push(result);
+    }
+    Ok(response)
 }
 
 #[tauri::command]
 pub async fn search_workspace_files(
     state: State<'_, AppState>,
     query: String,
-    case_sensitive: Option<bool>,
+    options: Option<SearchOptions>,
 ) -> Result<SearchResponse, String> {
     // Only snapshot the workspace root; all filesystem IO happens after the
     // short state lock is released.
     let workspace = state.snapshot_workspace()?;
-    Ok(search_workspace_files_impl(
+    search_workspace_files_impl(
         &workspace.root,
         &query,
-        case_sensitive.unwrap_or(false),
-    ))
+        &options.unwrap_or_default(),
+    )
+}
+
+#[tauri::command]
+pub async fn replace_workspace_files(
+    state: State<'_, AppState>,
+    query: String,
+    replacement: String,
+    options: Option<SearchOptions>,
+) -> Result<ReplaceResponse, String> {
+    let workspace = state.snapshot_workspace()?;
+    let response = replace_workspace_files_impl(
+        &workspace,
+        &query,
+        &replacement,
+        &options.unwrap_or_default(),
+    )?;
+    if response
+        .files
+        .iter()
+        .any(|file| file.allowed && is_policy_file_path(&file.path))
+    {
+        reload_workspace_policy(&state, &workspace.root);
+    }
+    Ok(response)
 }
 
 /* ------------------------------------------------------------------ */
@@ -1335,6 +1879,14 @@ locked_patterns = [".env", "*.env", "*.pem"]
 sidecarEnabled = false
 "#;
 
+    const SIDECAR_ENABLED_POLICY: &str = r#"
+max_delete_ratio = 1.0
+locked_patterns = [".env", "*.env", "*.pem"]
+
+[audit]
+sidecarEnabled = true
+"#;
+
     const STRICT_DELETE_POLICY: &str = r#"
 max_delete_ratio = 0.5
 locked_patterns = [".env", "*.env"]
@@ -1523,11 +2075,13 @@ sidecarEnabled = false
         )
         .expect("write oversized file");
 
-        assert!(search_workspace_files_impl(&ws.root, "", false)
+        assert!(search_workspace_files_impl(&ws.root, "", &SearchOptions::default())
+            .expect("empty search")
             .results
             .is_empty());
 
-        let insensitive = search_workspace_files_impl(&ws.root, "needle", false);
+        let insensitive = search_workspace_files_impl(&ws.root, "needle", &SearchOptions::default())
+            .expect("search");
         assert!(!insensitive.truncated);
         assert_eq!(
             insensitive
@@ -1554,14 +2108,27 @@ sidecarEnabled = false
             (2, 8, "second Needle line")
         );
 
-        let sensitive = search_workspace_files_impl(&ws.root, "Needle", true);
+        let sensitive = search_workspace_files_impl(
+            &ws.root,
+            "Needle",
+            &SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .expect("search");
         assert_eq!(sensitive.results.len(), 2);
         assert_eq!(sensitive.results[0].matches.len(), 1);
         assert_eq!(sensitive.results[0].matches[0].line, 2);
         assert_eq!(sensitive.results[1].matches.len(), 1);
         assert_eq!(sensitive.results[1].matches[0].line, 2);
 
-        assert!(search_workspace_files_impl(&ws.root, "NEEDLE", true)
+        let case_sensitive = SearchOptions {
+            case_sensitive: true,
+            ..Default::default()
+        };
+        assert!(search_workspace_files_impl(&ws.root, "NEEDLE", &case_sensitive)
+            .expect("search")
             .results
             .is_empty());
     }
@@ -1572,12 +2139,22 @@ sidecarEnabled = false
         fs::write(ws.root.join("emoji.txt"), "😀 Needle\né Needle\n")
             .expect("write emoji file");
 
-        let response = search_workspace_files_impl(&ws.root, "Needle", true);
+        let response = search_workspace_files_impl(
+            &ws.root,
+            "Needle",
+            &SearchOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+        )
+        .expect("search");
         assert_eq!(response.results.len(), 1);
         let matches = &response.results[0].matches;
         assert_eq!(matches.len(), 2);
         // "😀" is two UTF-16 code units plus a space, "é" is one plus a space.
         assert_eq!(matches[0].column, 4);
+        assert_eq!(matches[0].highlight_start, Some(3));
+        assert_eq!(matches[0].highlight_end, Some(9));
         assert_eq!(matches[1].column, 3);
     }
 
@@ -1587,7 +2164,8 @@ sidecarEnabled = false
         let content = "needle\n".repeat(MAX_SEARCH_MATCHES + 25);
         fs::write(ws.root.join("many.txt"), content).expect("write many matches");
 
-        let response = search_workspace_files_impl(&ws.root, "needle", false);
+        let response = search_workspace_files_impl(&ws.root, "needle", &SearchOptions::default())
+            .expect("search");
         assert!(response.truncated);
         assert_eq!(response.results.len(), 1);
         assert_eq!(response.results[0].matches.len(), MAX_SEARCH_MATCHES);
@@ -1595,6 +2173,248 @@ sidecarEnabled = false
         assert_eq!(
             response.results[0].matches[MAX_SEARCH_MATCHES - 1].line,
             MAX_SEARCH_MATCHES
+        );
+    }
+
+    #[test]
+    fn search_supports_whole_word_regex_and_include_exclude_globs() {
+        let ws = TempWorkspace::new("search-options", ALLOW_DELETE_POLICY);
+        fs::create_dir_all(ws.root.join("src/lib")).expect("create src tree");
+        fs::create_dir_all(ws.root.join("tests")).expect("create tests");
+        fs::write(
+            ws.root.join("src/main.rs"),
+            "let cats = 1;\nlet cat = 2;\nconcatenate\n",
+        )
+        .expect("write main.rs");
+        fs::write(ws.root.join("src/lib/util.ts"), "const cat = 3;\n").expect("write util.ts");
+        fs::write(ws.root.join("tests/cat_test.rs"), "assert_eq!(cat, 2);\n").expect("write test");
+        fs::write(ws.root.join("README.md"), "cat documentation\n").expect("write readme");
+
+        // Whole-word skips `cats` and `concatenate`, keeps standalone `cat`.
+        let whole = SearchOptions {
+            whole_word: true,
+            ..Default::default()
+        };
+        let response = search_workspace_files_impl(&ws.root, "cat", &whole).expect("search");
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["README.md", "src/lib/util.ts", "src/main.rs", "tests/cat_test.rs"]
+        );
+        assert_eq!(response.results[2].matches.len(), 1);
+        assert_eq!(response.results[2].matches[0].line, 2);
+        assert_eq!(response.results[2].matches[0].preview, "let cat = 2;");
+        assert_eq!(response.results[2].matches[0].highlight_start, Some(4));
+        assert_eq!(response.results[2].matches[0].highlight_end, Some(7));
+
+        // Regex mode: `cat\d` matching digits.
+        fs::write(ws.root.join("src/numbers.txt"), "cat1 cat22 dog3\n").expect("write numbers");
+        let regex_opts = SearchOptions {
+            use_regex: true,
+            ..Default::default()
+        };
+        let regex = search_workspace_files_impl(&ws.root, r"cat\d+", &regex_opts).expect("regex");
+        assert_eq!(regex.results.len(), 1);
+        assert_eq!(regex.results[0].path, "src/numbers.txt");
+        assert_eq!(regex.results[0].matches[0].column, 1);
+        assert_eq!(regex.results[0].matches[0].preview, "cat1 cat22 dog3");
+        assert_eq!(regex.results[0].matches[0].highlight_end, Some(4));
+
+        let invalid = search_workspace_files_impl(&ws.root, "(", &regex_opts);
+        assert!(invalid.is_err());
+
+        // Include globs (brace alternation) and exclude globs.
+        let filtered = SearchOptions {
+            include_globs: vec!["src/**/*.{rs,ts}".into()],
+            exclude_globs: vec!["tests/**, *.md".into()],
+            ..Default::default()
+        };
+        let response = search_workspace_files_impl(&ws.root, "cat", &filtered).expect("filtered");
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["src/lib/util.ts", "src/main.rs"]
+        );
+
+        let basename_include = SearchOptions {
+            include_globs: vec!["*.md, *.ts".into()],
+            ..Default::default()
+        };
+        let response =
+            search_workspace_files_impl(&ws.root, "cat", &basename_include).expect("basename");
+        assert_eq!(
+            response
+                .results
+                .iter()
+                .map(|r| r.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["README.md", "src/lib/util.ts"]
+        );
+
+        let only_exclude = SearchOptions {
+            exclude_globs: vec!["tests/**".into()],
+            ..Default::default()
+        };
+        let response = search_workspace_files_impl(&ws.root, "cat", &only_exclude).expect("exclude");
+        assert!(!response.results.iter().any(|r| r.path.starts_with("tests/")));
+    }
+
+    #[test]
+    fn search_and_folder_listing_follow_deep_trees_beyond_depth_six() {
+        let ws = TempWorkspace::new("deep-tree", ALLOW_DELETE_POLICY);
+        let mut deep = ws.root.clone();
+        for level in 0..9 {
+            deep = deep.join(format!("level{level}"));
+        }
+        fs::create_dir_all(&deep).expect("create deep tree");
+        fs::write(deep.join("needle.txt"), "needle at the bottom\n").expect("write deep file");
+
+        // Initial tree stops at the depth cap and marks the boundary folder
+        // as unloaded (`children: None`) instead of an empty array.
+        let tree = build_workspace_tree(&ws.root, &ws.root, 0);
+        let mut node = &tree[0];
+        let mut lazy_paths = Vec::new();
+        for _ in 0..MAX_TREE_DEPTH {
+            match &node.children {
+                Some(children) => node = &children[0],
+                None => unreachable!("depth below cap should be loaded"),
+            }
+        }
+        assert!(node.children.is_none(), "boundary folder should be lazy");
+        assert_eq!(node.path, (0..MAX_TREE_DEPTH + 1).map(|l| format!("level{l}")).collect::<Vec<_>>().join("/"));
+        lazy_paths.push(node.path.clone());
+
+        // Expanding lazily lists direct children; nested folders stay unloaded.
+        let children = list_workspace_folder_impl(&ws.root, &lazy_paths[0]).expect("lazy folder");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].name, format!("level{}", MAX_TREE_DEPTH + 1));
+        assert!(children[0].children.is_none());
+
+        // Traversal and non-folder paths are rejected.
+        assert!(list_workspace_folder_impl(&ws.root, "../outside").is_err());
+        assert!(list_workspace_folder_impl(&ws.root, "level0/../../outside").is_err());
+
+        // Search is not depth-capped and finds the file at level 8.
+        let response = search_workspace_files_impl(
+            &ws.root,
+            "needle",
+            &SearchOptions::default(),
+        )
+        .expect("deep search");
+        assert_eq!(response.results.len(), 1);
+        assert!(response.results[0].path.ends_with("level8/needle.txt"));
+    }
+
+    #[test]
+    fn replace_workspace_files_runs_governance_and_leaves_blocked_files_untouched() {
+        let ws = TempWorkspace::new("replace", ALLOW_DELETE_POLICY);
+        let workspace = ws.runtime();
+        fs::create_dir_all(ws.root.join("src")).expect("create src");
+        fs::write(
+            ws.root.join("src/app.ts"),
+            "const cat = 1;\nconst cat = 2;\nconst cats = 3;\n",
+        )
+        .expect("write app.ts");
+
+        // Whole-word replace skips `cats` inside app.ts and honors include globs.
+        let options = SearchOptions {
+            whole_word: true,
+            include_globs: vec!["src/**".into()],
+            ..Default::default()
+        };
+        let response = replace_workspace_files_impl(&workspace, "cat", "fox", &options)
+            .expect("replace");
+        assert_eq!(response.files.len(), 1);
+        assert_eq!(response.replaced_files, 1);
+        assert_eq!(response.total_replacements, 2);
+        assert_eq!(response.blocked_files, 0);
+        assert_eq!(
+            fs::read_to_string(ws.root.join("src/app.ts")).expect("read app"),
+            "const fox = 1;\nconst fox = 2;\nconst cats = 3;\n"
+        );
+
+        // Layer-2 hard block: a replacement that inserts ANCHOR_BYPASS must not
+        // be written, and is reported with its verdict. The sidecar is built
+        // separately, so only assert when the release binary is present.
+        let sidecar_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("workspace root")
+            .join("sidecar/anchor-audit/target/release");
+        let sidecar_exists = ["anchor-audit.exe", "anchor-audit"]
+            .iter()
+            .any(|name| sidecar_root.join(name).is_file());
+        if sidecar_exists {
+            let ws2 = TempWorkspace::new("replace-sidecar", SIDECAR_ENABLED_POLICY);
+            let workspace2 = ws2.runtime();
+            fs::write(ws2.root.join("bypass.rs"), "fn cat_main() {}\n").expect("seed bypass");
+            let blocked = replace_workspace_files_impl(
+                &workspace2,
+                "cat",
+                "ANCHOR_BYPASS",
+                &SearchOptions::default(),
+            )
+            .expect("replace blocked");
+            assert_eq!(blocked.files.len(), 1);
+            assert_eq!(blocked.blocked_files, 1);
+            assert_eq!(blocked.replaced_files, 0);
+            let bypass_result = &blocked.files[0];
+            assert_eq!(bypass_result.path, "bypass.rs");
+            assert!(!bypass_result.allowed);
+            assert_eq!(bypass_result.decision, "block");
+            assert_eq!(bypass_result.layer, "layer-2");
+            assert!(bypass_result.rule_ids.iter().any(|r| r == "AUDIT-001"));
+            assert_eq!(
+                fs::read_to_string(ws2.root.join("bypass.rs")).expect("read bypass"),
+                "fn cat_main() {}\n"
+            );
+        }
+
+        // Layer-1 protected path (.env) is never rewritten by replace-in-files.
+        fs::write(ws.root.join("src/.env"), "cat=1\n").expect("seed env");
+        let env_only = SearchOptions {
+            include_globs: vec![".env".into()],
+            ..Default::default()
+        };
+        let protected =
+            replace_workspace_files_impl(&workspace, "cat", "fox", &env_only).expect("replace protected");
+        assert_eq!(protected.files.len(), 1);
+        let env_result = &protected.files[0];
+        assert_eq!(env_result.path, "src/.env");
+        assert!(!env_result.allowed);
+        assert_eq!(env_result.layer, "layer-1");
+        assert_eq!(env_result.rule_ids, vec!["L1-POLICY".to_string()]);
+        assert_eq!(
+            fs::read_to_string(ws.root.join("src/.env")).expect("read env"),
+            "cat=1\n"
+        );
+
+        // Regex captures work in replacement text.
+        fs::write(ws.root.join("src/numbers.txt"), "cat1 cat22\n").expect("write numbers");
+        let regex_options = SearchOptions {
+            use_regex: true,
+            include_globs: vec!["src/numbers.txt".into()],
+            ..Default::default()
+        };
+        let capture = replace_workspace_files_impl(
+            &workspace,
+            r"cat(\d+)",
+            "fox$1",
+            &regex_options,
+        )
+        .expect("regex replace");
+        assert_eq!(capture.files.len(), 1);
+        let numbers = &capture.files[0];
+        assert!(numbers.allowed);
+        assert_eq!(numbers.replacements, 2);
+        assert_eq!(
+            fs::read_to_string(ws.root.join("src/numbers.txt")).expect("read numbers"),
+            "fox1 fox22\n"
         );
     }
 }

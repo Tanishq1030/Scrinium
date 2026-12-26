@@ -9,6 +9,11 @@
     "lint": "oxlint",
     "preview": "vite preview",
     "sidecar:build": "node scripts/ensure-sidecar.mjs",
+    "e2e": "node scripts/e2e/run-all.mjs",
+    "e2e:features": "node scripts/e2e/workspace-features.mjs",
+    "e2e:dirty": "node scripts/e2e/dirty-buffer.mjs",
+    "e2e:workspace": "node scripts/e2e/workspace-media-language.mjs",
+    "e2e:release": "node scripts/e2e/release-smoke.mjs",
     "tauri": "tauri"
   },
   "dependencies": {
