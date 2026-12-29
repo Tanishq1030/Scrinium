@@ -43,6 +43,9 @@ jobs:
 
       - run: npm ci
 
+      - name: Build bundled audit sidecar
+        run: npm run sidecar:build
+
       - name: Rust tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
 
@@ -85,7 +88,9 @@ jobs:
             -PassThru -WindowStyle Hidden
           Set-Content -Path $pidFile -Value $proc.Id -Encoding ascii
 
-          $deadline = (Get-Date).AddMinutes(15)
+          # Cold Rust builds on a fresh runner take ~15 minutes; leave plenty of
+          # headroom so the wait loop only covers the app launch itself.
+          $deadline = (Get-Date).AddMinutes(30)
           $ready = $false
           while (-not $ready -and (Get-Date) -lt $deadline) {
             try {
@@ -97,6 +102,12 @@ jobs:
             if (-not $ready) { Start-Sleep -Seconds 3 }
           }
           if (-not $ready) {
+            Write-Host "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+            Get-Process scrinium, msedgewebview2, cargo, node -ErrorAction SilentlyContinue |
+              Select-Object Id, ProcessName, ExitTime | Format-Table -AutoSize
+            Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+              Where-Object { $_.LocalPort -in 5173, 9222 } |
+              Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
             if (Test-Path $log) { Get-Content $log -Tail 200 }
             throw "Timed out waiting for the WebView2 remote debugging endpoint"
           }
