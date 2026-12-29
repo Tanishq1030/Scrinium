@@ -456,7 +456,11 @@ try {
     if (btn) btn.click();
   })()`);
   await waitActiveText("xml", "<svg");
-  const originalSvg = fs.readFileSync(absWs("src/drawing.svg"), "utf8");
+  // Monaco normalizes model EOLs to LF, while Windows checkouts may copy the
+  // fixture with CRLF endings; compare against the normalized content.
+  const originalSvg = fs
+    .readFileSync(absWs("src/drawing.svg"), "utf8")
+    .replace(/\r\n/g, "\n");
   const editedSvg = originalSvg.replace(
     "<svg ",
     "<!-- SCRINIUM_SVG_EDIT -->\n<svg "
