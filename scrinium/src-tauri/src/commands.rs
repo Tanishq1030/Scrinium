@@ -54,12 +54,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// Reject absolute paths, drive prefixes, and `..` traversal before touching disk.
+///
+/// Normalize separators first so Windows-style escapes are also rejected when
+/// the workspace policy is evaluated on Unix hosts.
 fn is_safe_relative_path(rel_path: &str) -> bool {
     let trimmed = rel_path.trim();
     if trimmed.is_empty() {
         return false;
     }
-    let path = Path::new(trimmed);
+    let normalized = trimmed.replace('\\', "/");
+    let bytes = normalized.as_bytes();
+    if bytes.first() == Some(&b'/') {
+        return false;
+    }
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let path = Path::new(&normalized);
     if path.is_absolute() {
         return false;
     }
@@ -463,24 +474,38 @@ fn resolve_sidecar_executable(
         return configured.to_path_buf();
     }
 
-    let file_name = configured.file_name();
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(resource_dir) = resource_dir {
-        if let Some(name) = file_name {
-            candidates.push(resource_dir.join("sidecar").join(name));
+    // Shared `anchor.policy.toml` files may name the Windows `.exe`; on Unix
+    // hosts also accept the extension-less binary produced by Cargo.
+    #[allow(unused_mut)]
+    let mut relative_executables: Vec<&Path> = vec![configured];
+    #[cfg(not(windows))]
+    if let Some(stripped) = cfg.executable.strip_suffix(".exe") {
+        if !stripped.is_empty() {
+            relative_executables.push(Path::new(stripped));
         }
-        candidates.push(resource_dir.join(configured));
-    }
-    candidates.push(root.join(configured));
-
-    // Under `tauri dev` (or `cargo test`) the release sidecar lives in the
-    // repository even when the user opens a workspace outside this checkout.
-    #[cfg(debug_assertions)]
-    if let Some(project_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        candidates.push(project_root.join(configured));
     }
 
-    let fallback = if let (Some(resource_dir), Some(name)) = (resource_dir, file_name) {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for relative in &relative_executables {
+        if let Some(resource_dir) = resource_dir {
+            if let Some(name) = relative.file_name() {
+                candidates.push(resource_dir.join("sidecar").join(name));
+            }
+            candidates.push(resource_dir.join(relative));
+        }
+        candidates.push(root.join(relative));
+
+        // Under `tauri dev` (or `cargo test`) the release sidecar lives in the
+        // repository even when the user opens a workspace outside this checkout.
+        #[cfg(debug_assertions)]
+        if let Some(project_root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+            candidates.push(project_root.join(relative));
+        }
+    }
+
+    let fallback = if let (Some(resource_dir), Some(name)) =
+        (resource_dir, configured.file_name())
+    {
         resource_dir.join("sidecar").join(name)
     } else {
         root.join(configured)
@@ -1736,9 +1761,13 @@ mod tests {
         assert!(is_safe_relative_path("./src/lib.rs"));
         assert!(!is_safe_relative_path(""));
         assert!(!is_safe_relative_path("../outside.txt"));
+        assert!(!is_safe_relative_path("..\\outside.txt"));
         assert!(!is_safe_relative_path("src/../../outside.txt"));
         assert!(!is_safe_relative_path("/etc/passwd"));
+        assert!(!is_safe_relative_path("\\\\server\\share\\file.txt"));
         assert!(!is_safe_relative_path("C:/Windows/win.ini"));
+        assert!(!is_safe_relative_path("C:\\Windows\\win.ini"));
+        assert!(!is_safe_relative_path("c:relative.txt"));
     }
 
     #[test]
@@ -1772,7 +1801,8 @@ mod tests {
             .parent()
             .expect("workspace root");
         let rel_exe = "sidecar/anchor-audit/target/release/anchor-audit.exe";
-        if !root.join(rel_exe).exists() {
+        let rel_exe_unix = rel_exe.strip_suffix(".exe").unwrap_or(rel_exe);
+        if !root.join(rel_exe).exists() && !root.join(rel_exe_unix).exists() {
             return; // release sidecar not built in this environment
         }
         let cfg = crate::policy::AuditSidecarConfig {

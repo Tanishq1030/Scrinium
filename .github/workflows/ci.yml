@@ -79,37 +79,55 @@ jobs:
 
       - name: Start Scrinium dev app with WebView2 remote debugging
         shell: pwsh
+        env:
+          SCRINIUM_E2E_PORT: "9222"
+          SCRINIUM_E2E_URL_INCLUDES: "localhost:5173"
+          SCRINIUM_E2E_WAIT_MS: "600000"
         run: |
-          $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
+          # Pass the debugging flags through Tauri's window config instead of
+          # relying on WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS env propagation.
+          $configPath = Join-Path $env:RUNNER_TEMP "e2e-tauri.conf.json"
+          @'
+          {
+            "app": {
+              "windows": [
+                {
+                  "label": "main",
+                  "title": "Scrinium",
+                  "width": 1200,
+                  "height": 800,
+                  "resizable": true,
+                  "fullscreen": false,
+                  "additionalBrowserArgs": "--remote-debugging-port=9222 --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+                  "dataDirectory": "e2e-cdp"
+                }
+              ]
+            }
+          }
+          '@ | Set-Content -Path $configPath -Encoding utf8
+
           $log = Join-Path $env:RUNNER_TEMP "tauri-dev.log"
           $pidFile = Join-Path $env:RUNNER_TEMP "tauri-dev.pid"
           $proc = Start-Process -FilePath "cmd.exe" `
-            -ArgumentList @("/c", "npx tauri dev > `"$log`" 2>&1") `
+            -ArgumentList @("/c", "npx tauri dev --config `"$configPath`" > `"$log`" 2>&1") `
             -PassThru -WindowStyle Hidden
           Set-Content -Path $pidFile -Value $proc.Id -Encoding ascii
 
-          # Cold Rust builds on a fresh runner take ~15 minutes; leave plenty of
-          # headroom so the wait loop only covers the app launch itself.
-          $deadline = (Get-Date).AddMinutes(30)
-          $ready = $false
-          while (-not $ready -and (Get-Date) -lt $deadline) {
-            try {
-              $targets = Invoke-RestMethod -Uri "http://127.0.0.1:9222/json" -TimeoutSec 2
-              $ready = [bool]($targets | Where-Object {
-                $_.type -eq "page" -and $_.url -match "localhost:5173"
-              })
-            } catch {}
-            if (-not $ready) { Start-Sleep -Seconds 3 }
-          }
-          if (-not $ready) {
-            Write-Host "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"
+          # Wait for the rendered app shell (not just the CDP target) so Vite
+          # has finished pre-bundling dependencies before the suites connect.
+          $PSNativeCommandUseErrorActionPreference = $false
+          node scripts/e2e/wait-ready.mjs
+          if ($LASTEXITCODE -ne 0) {
             Get-Process scrinium, msedgewebview2, cargo, node -ErrorAction SilentlyContinue |
               Select-Object Id, ProcessName, ExitTime | Format-Table -AutoSize
+            Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" -ErrorAction SilentlyContinue |
+              Where-Object { $_.CommandLine -match "scrinium" } |
+              Select-Object ProcessId, CommandLine | Format-List
             Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
               Where-Object { $_.LocalPort -in 5173, 9222 } |
               Select-Object LocalAddress, LocalPort, OwningProcess | Format-Table -AutoSize
             if (Test-Path $log) { Get-Content $log -Tail 200 }
-            throw "Timed out waiting for the WebView2 remote debugging endpoint"
+            throw "Timed out waiting for the Scrinium app shell over CDP"
           }
           Write-Host "Scrinium dev app is ready for CDP E2E."
 

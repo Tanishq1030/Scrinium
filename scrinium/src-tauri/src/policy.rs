@@ -47,7 +47,11 @@ pub struct AuditSidecarConfig {
 }
 
 fn default_audit_executable() -> String {
-    "sidecar/anchor-audit/target/release/anchor-audit.exe".into()
+    if cfg!(windows) {
+        "sidecar/anchor-audit/target/release/anchor-audit.exe".into()
+    } else {
+        "sidecar/anchor-audit/target/release/anchor-audit".into()
+    }
 }
 
 fn default_audit_timeout_ms() -> u64 {

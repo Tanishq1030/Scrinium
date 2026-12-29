@@ -112,7 +112,7 @@ Each suite starts from a clean app config, builds isolated workspaces under the 
 The repository-root `.github/workflows/ci.yml` has two jobs (each runs with `scrinium/` as its working directory):
 
 - **checks** (Ubuntu): installs Tauri Linux dependencies, builds the release sidecar, runs `cargo test --manifest-path src-tauri/Cargo.toml`, `npm run lint`, and `npm run build`.
-- **e2e-windows** (Windows): builds the release sidecar, launches `tauri dev` with WebView2 remote debugging on port 9222, runs `npm run e2e`, uploads the dev log, and tears down the process tree.
+- **e2e-windows** (Windows): builds the release sidecar, launches `tauri dev` with a WebView2 debug-port window config (`--config`, port 9222), waits for the rendered app shell via `scripts/e2e/wait-ready.mjs`, runs `npm run e2e`, uploads the dev log, and tears down the process tree.
 
 ## Architecture
 
