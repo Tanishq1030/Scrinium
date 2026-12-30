@@ -14,6 +14,7 @@
     "e2e:dirty": "node scripts/e2e/dirty-buffer.mjs",
     "e2e:workspace": "node scripts/e2e/workspace-media-language.mjs",
     "e2e:terminal": "node scripts/e2e/terminal-surface.mjs",
+    "e2e:palette": "node scripts/e2e/palette-navigation.mjs",
     "e2e:release": "node scripts/e2e/release-smoke.mjs",
     "tauri": "tauri"
   },

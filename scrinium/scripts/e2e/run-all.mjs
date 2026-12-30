@@ -12,6 +12,7 @@ const suites = [
   "dirty-buffer.mjs",
   "workspace-media-language.mjs",
   "terminal-surface.mjs",
+  "palette-navigation.mjs",
 ];
 
 let failed = false;

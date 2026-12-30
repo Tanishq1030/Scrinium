@@ -29,6 +29,7 @@ import {
   isSvgPath,
   type FileViewKind,
 } from "./lib/fileTypes";
+import { fuzzyMatch, splitHighlight } from "./lib/palette";
 import {
   THEMES,
   applyThemeToDocument,
@@ -306,6 +307,37 @@ function renderSearchPreview(
   );
 }
 
+/** Render a fuzzy-matched label with highlighted characters. */
+function MatchText({
+  text,
+  indices,
+}: {
+  text: string;
+  indices: number[];
+}) {
+  const segments = splitHighlight(text, indices);
+  if (segments.length === 1 && !segments[0].match) {
+    return <>{text}</>;
+  }
+  return (
+    <>
+      {segments.map((segment, index) =>
+        segment.match ? (
+          <mark
+            key={index}
+            className="scrinium-palette-match"
+            style={styles.paletteMatch}
+          >
+            {segment.text}
+          </mark>
+        ) : (
+          <span key={index}>{segment.text}</span>
+        )
+      )}
+    </>
+  );
+}
+
 function pathPromptMeta(prompt: PathPromptState) {
   switch (prompt.kind) {
     case "newFile":
@@ -366,9 +398,11 @@ export default function App() {
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [commandPaletteQuery, setCommandPaletteQuery] = useState("");
+  const [commandPaletteIndex, setCommandPaletteIndex] = useState(0);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [quickOpenOpen, setQuickOpenOpen] = useState(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState("");
+  const [quickOpenIndex, setQuickOpenIndex] = useState(0);
   const [findRequest, setFindRequest] = useState(0);
   const [fileSearchQuery, setFileSearchQuery] = useState("");
   const [fileSearchCaseSensitive, setFileSearchCaseSensitive] = useState(false);
@@ -1211,8 +1245,10 @@ export default function App() {
     pendingRevealRef.current = null;
     setQuickOpenOpen(false);
     setQuickOpenQuery("");
+    setQuickOpenIndex(0);
     setCommandPaletteOpen(false);
     setCommandPaletteQuery("");
+    setCommandPaletteIndex(0);
     setTerminalOpen(false);
     setPathPrompt(null);
     setPathPromptError(null);
@@ -1843,6 +1879,10 @@ export default function App() {
         e.preventDefault();
         setCommandPaletteOpen(!commandPaletteOpen);
         setCommandPaletteQuery("");
+        setCommandPaletteIndex(0);
+        setQuickOpenOpen(false);
+        setQuickOpenQuery("");
+        setQuickOpenIndex(0);
         return;
       }
       // Quick open
@@ -1850,6 +1890,10 @@ export default function App() {
         e.preventDefault();
         setQuickOpenOpen(!quickOpenOpen);
         setQuickOpenQuery("");
+        setQuickOpenIndex(0);
+        setCommandPaletteOpen(false);
+        setCommandPaletteQuery("");
+        setCommandPaletteIndex(0);
         return;
       }
       // Save As
@@ -1966,6 +2010,124 @@ export default function App() {
     unsavedConfirm?.kind === "closeTab"
       ? (tabs.find((t) => t.id === unsavedConfirm.tabId) ?? null)
       : null;
+
+  const commands: Array<{ label: string; action: () => void; hint: string }> = [
+    { label: "Save File", action: () => void saveFile(false), hint: "Ctrl+S" },
+    { label: "Save As...", action: beginSaveAs, hint: "Ctrl+Shift+S" },
+    { label: "Switch Workspace...", action: openWorkspacePrompt, hint: "Ctrl+Shift+O" },
+    {
+      label: "Open File",
+      action: () => {
+        setQuickOpenOpen(true);
+        setQuickOpenQuery("");
+        setQuickOpenIndex(0);
+      },
+      hint: "Ctrl+P",
+    },
+    { label: "New File", action: () => beginNewFile(), hint: "Ctrl+N" },
+    { label: "New Folder", action: () => beginNewFolder(), hint: "" },
+    { label: "Refresh Explorer", action: () => void refreshFileTree(true), hint: "" },
+    { label: "Toggle Governance", action: () => setActivityTab("governance"), hint: "" },
+    { label: "Toggle Settings", action: () => setActivityTab("settings"), hint: "" },
+    { label: "Close Tab", action: () => activeTabId && closeTab(activeTabId), hint: "Ctrl+W" },
+    {
+      label: "Find in File",
+      action: () => setFindRequest((n) => n + 1),
+      hint: "Ctrl+F",
+    },
+    { label: "Search in Files", action: () => openWorkspaceSearch(), hint: "Ctrl+Shift+F" },
+    { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
+    {
+      label: "Toggle Terminal",
+      action: () => setTerminalOpen((open) => !open),
+      hint: "Ctrl+`",
+    },
+    ...THEMES.map((t) => ({
+      label: `Theme: ${t.name}`,
+      action: () => setThemeId(t.id),
+      hint: t.id === themeId ? "active" : t.appearance,
+    })),
+  ];
+  const filteredCommands: Array<{
+    label: string;
+    action: () => void;
+    hint: string;
+    score: number;
+    indices: number[];
+  }> = [];
+  for (const cmd of commands) {
+    const match = fuzzyMatch(commandPaletteQuery, cmd.label);
+    if (!match) continue;
+    filteredCommands.push({
+      ...cmd,
+      score: match.score,
+      indices: match.indices,
+    });
+  }
+  filteredCommands.sort((a, b) => b.score - a.score);
+  const activeCommandIndex = Math.min(
+    commandPaletteIndex,
+    Math.max(0, filteredCommands.length - 1)
+  );
+
+  const filteredFiles: Array<{
+    file: WorkspaceNode;
+    score: number;
+    nameIndices: number[];
+    pathIndices: number[];
+  }> = [];
+  for (const file of flattenFiles(fileTree)) {
+    const nameMatch = fuzzyMatch(quickOpenQuery, file.name);
+    const pathMatch = fuzzyMatch(quickOpenQuery, file.path);
+    if (!nameMatch && !pathMatch) continue;
+    let score = nameMatch ? nameMatch.score + 4 : pathMatch!.score;
+    if (nameMatch && pathMatch) {
+      score = Math.max(nameMatch.score + 4, pathMatch.score);
+    }
+    if (tabs.some((tab) => tab.path === file.path)) score += 2;
+    filteredFiles.push({
+      file,
+      score,
+      nameIndices: nameMatch?.indices ?? [],
+      pathIndices: nameMatch ? [] : (pathMatch?.indices ?? []),
+    });
+  }
+  filteredFiles.sort(
+    (a, b) => b.score - a.score || a.file.path.localeCompare(b.file.path)
+  );
+  const visibleQuickOpenFiles = filteredFiles.slice(0, 50);
+  const activeFileIndex = Math.min(
+    quickOpenIndex,
+    Math.max(0, visibleQuickOpenFiles.length - 1)
+  );
+
+  const runCommandAt = (index: number) => {
+    const cmd = filteredCommands[index];
+    if (!cmd) return;
+    setCommandPaletteOpen(false);
+    cmd.action();
+  };
+
+  const openQuickFileAt = (index: number) => {
+    const entry = visibleQuickOpenFiles[index];
+    if (!entry) return;
+    setQuickOpenOpen(false);
+    void openFile(entry.file.path);
+  };
+
+  useEffect(() => {
+    const active = document.querySelector<HTMLElement>(
+      '.scrinium-palette-item[data-active="true"]'
+    );
+    active?.scrollIntoView({ block: "nearest" });
+  }, [
+    commandPaletteOpen,
+    quickOpenOpen,
+    commandPaletteIndex,
+    quickOpenIndex,
+    commandPaletteQuery,
+    quickOpenQuery,
+  ]);
 
   return (
     <div style={styles.shell}>
@@ -3102,7 +3264,14 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={() => setCommandPaletteOpen(!commandPaletteOpen)}
+            onClick={() => {
+              setCommandPaletteOpen((open) => !open);
+              setCommandPaletteQuery("");
+              setCommandPaletteIndex(0);
+              setQuickOpenOpen(false);
+              setQuickOpenQuery("");
+              setQuickOpenIndex(0);
+            }}
             style={styles.statusBtn}
             title="Command Palette (Ctrl+Shift+P)"
           >
@@ -3139,66 +3308,136 @@ export default function App() {
 
       {/* ===================== Command Palette ===================== */}
       {commandPaletteOpen && (
-        <div style={styles.commandPaletteBackdrop} onClick={() => setCommandPaletteOpen(false)}>
-          <div style={styles.commandPalette}>
+        <div
+          style={styles.commandPaletteBackdrop}
+          onClick={() => setCommandPaletteOpen(false)}
+        >
+          <div
+            className="scrinium-palette-dialog"
+            role="dialog"
+            aria-label="Command Palette"
+            style={styles.commandPalette}
+          >
             <input
               autoFocus
+              className="scrinium-palette-input"
+              role="combobox"
+              aria-label="Command query"
+              aria-autocomplete="list"
+              aria-expanded="true"
+              aria-controls="scrinium-command-results"
+              aria-activedescendant={
+                filteredCommands.length > 0
+                  ? `scrinium-command-${activeCommandIndex}`
+                  : undefined
+              }
               value={commandPaletteQuery}
-              onChange={(e) => setCommandPaletteQuery(e.target.value)}
+              onChange={(e) => {
+                setCommandPaletteQuery(e.target.value);
+                setCommandPaletteIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setCommandPaletteIndex((index) =>
+                    filteredCommands.length === 0
+                      ? 0
+                      : (Math.min(index, filteredCommands.length - 1) + 1) %
+                        filteredCommands.length
+                  );
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setCommandPaletteIndex((index) =>
+                    filteredCommands.length === 0
+                      ? 0
+                      : (Math.min(index, filteredCommands.length - 1) +
+                          filteredCommands.length -
+                          1) %
+                        filteredCommands.length
+                  );
+                  return;
+                }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  runCommandAt(activeCommandIndex);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setCommandPaletteOpen(false);
+                }
+              }}
               placeholder="Type a command (e.g. 'save', 'open file', 'governance')"
               style={styles.commandPaletteInput}
             />
-            <div style={styles.commandPaletteResults}>
-              {[
-                { label: "Save File", action: () => void saveFile(false), hint: "Ctrl+S" },
-                { label: "Save As...", action: beginSaveAs, hint: "Ctrl+Shift+S" },
-                { label: "Switch Workspace...", action: openWorkspacePrompt, hint: "Ctrl+Shift+O" },
-                { label: "Open File", action: () => setQuickOpenOpen(true), hint: "Ctrl+P" },
-                { label: "New File", action: () => beginNewFile(), hint: "Ctrl+N" },
-                { label: "New Folder", action: () => beginNewFolder(), hint: "" },
-                { label: "Refresh Explorer", action: () => void refreshFileTree(true), hint: "" },
-                { label: "Toggle Governance", action: () => setActivityTab("governance"), hint: "" },
-                { label: "Toggle Settings", action: () => setActivityTab("settings"), hint: "" },
-                { label: "Close Tab", action: () => activeTabId && closeTab(activeTabId), hint: "Ctrl+W" },
-                {
-                  label: "Find in File",
-                  action: () => setFindRequest((n) => n + 1),
-                  hint: "Ctrl+F",
-                },
-                { label: "Search in Files", action: () => openWorkspaceSearch(), hint: "Ctrl+Shift+F" },
-                { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
-                {
-                  label: "Toggle Terminal",
-                  action: () => setTerminalOpen((open) => !open),
-                  hint: "Ctrl+`",
-                },
-                ...THEMES.map((t) => ({
-                  label: `Theme: ${t.name}`,
-                  action: () => setThemeId(t.id),
-                  hint: t.id === themeId ? "active" : t.appearance,
-                })),
-              ]
-                .filter((c) =>
-                  c.label.toLowerCase().includes(commandPaletteQuery.toLowerCase())
-                )
-                .map((cmd, idx) => (
-                  <button
-                    key={idx}
-                    className="scrinium-palette-item"
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setCommandPaletteOpen(false);
-                      cmd.action();
-                    }}
-                    style={styles.commandPaletteItem}
-                  >
-                    <span style={{ fontWeight: 600 }}>{cmd.label}</span>
-                    <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--ide-muted)" }}>
-                      {cmd.hint}
-                    </span>
-                  </button>
-                ))}
+            <div
+              className="scrinium-palette-results"
+              id="scrinium-command-results"
+              role="listbox"
+              aria-label="Commands"
+              style={styles.commandPaletteResults}
+            >
+              {filteredCommands.length === 0 ? (
+                <div
+                  className="scrinium-palette-empty"
+                  style={styles.paletteEmpty}
+                >
+                  No matching commands.
+                </div>
+              ) : (
+                filteredCommands.map((cmd, idx) => {
+                  const active = idx === activeCommandIndex;
+                  return (
+                    <button
+                      key={cmd.label}
+                      id={`scrinium-command-${idx}`}
+                      className="scrinium-palette-item"
+                      role="option"
+                      aria-selected={active}
+                      data-label={cmd.label}
+                      data-active={active ? "true" : "false"}
+                      type="button"
+                      onMouseEnter={() => setCommandPaletteIndex(idx)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        runCommandAt(idx);
+                      }}
+                      style={{
+                        ...styles.commandPaletteItem,
+                        background: active
+                          ? "var(--ide-side-active)"
+                          : "transparent",
+                      }}
+                    >
+                      <span style={{ fontWeight: 600 }}>
+                        <MatchText text={cmd.label} indices={cmd.indices} />
+                      </span>
+                      <span
+                        style={{
+                          marginLeft: "auto",
+                          fontSize: 10,
+                          color: "var(--ide-muted)",
+                        }}
+                      >
+                        {cmd.hint}
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="scrinium-palette-footer" style={styles.paletteFooter}>
+              <span>
+                {filteredCommands.length} command
+                {filteredCommands.length === 1 ? "" : "s"}
+              </span>
+              <span>Up/Down navigate - Enter run - Esc close</span>
             </div>
           </div>
         </div>
@@ -3206,38 +3445,147 @@ export default function App() {
 
       {/* ===================== Quick Open ===================== */}
       {quickOpenOpen && (
-        <div style={styles.commandPaletteBackdrop} onClick={() => setQuickOpenOpen(false)}>
-          <div style={styles.commandPalette}>
+        <div
+          style={styles.commandPaletteBackdrop}
+          onClick={() => setQuickOpenOpen(false)}
+        >
+          <div
+            className="scrinium-palette-dialog"
+            role="dialog"
+            aria-label="Quick Open"
+            style={styles.commandPalette}
+          >
             <input
               autoFocus
+              className="scrinium-palette-input"
+              role="combobox"
+              aria-label="File query"
+              aria-autocomplete="list"
+              aria-expanded="true"
+              aria-controls="scrinium-file-results"
+              aria-activedescendant={
+                visibleQuickOpenFiles.length > 0
+                  ? `scrinium-file-${activeFileIndex}`
+                  : undefined
+              }
               value={quickOpenQuery}
-              onChange={(e) => setQuickOpenQuery(e.target.value)}
+              onChange={(e) => {
+                setQuickOpenQuery(e.target.value);
+                setQuickOpenIndex(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuickOpenIndex((index) =>
+                    visibleQuickOpenFiles.length === 0
+                      ? 0
+                      : (Math.min(index, visibleQuickOpenFiles.length - 1) +
+                          1) %
+                        visibleQuickOpenFiles.length
+                  );
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuickOpenIndex((index) =>
+                    visibleQuickOpenFiles.length === 0
+                      ? 0
+                      : (Math.min(index, visibleQuickOpenFiles.length - 1) +
+                          visibleQuickOpenFiles.length -
+                          1) %
+                        visibleQuickOpenFiles.length
+                  );
+                  return;
+                }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  openQuickFileAt(activeFileIndex);
+                  return;
+                }
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setQuickOpenOpen(false);
+                }
+              }}
               placeholder="Open file..."
               style={styles.commandPaletteInput}
             />
-            <div style={styles.commandPaletteResults}>
-              {flattenFiles(fileTree)
-                .filter((f) =>
-                  f.name.toLowerCase().includes(quickOpenQuery.toLowerCase())
-                )
-                .map((file) => (
-                  <button
-                    key={file.path}
-                    className="scrinium-palette-item"
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setQuickOpenOpen(false);
-                      void openFile(file.path);
-                    }}
-                    style={styles.commandPaletteItem}
-                  >
-                    <span>{file.name}</span>
-                    <span style={{ marginLeft: "auto", fontSize: 10, color: "var(--ide-muted)" }}>
-                      {file.path}
-                    </span>
-                  </button>
-                ))}
+            <div
+              className="scrinium-palette-results"
+              id="scrinium-file-results"
+              role="listbox"
+              aria-label="Files"
+              style={styles.commandPaletteResults}
+            >
+              {visibleQuickOpenFiles.length === 0 ? (
+                <div
+                  className="scrinium-palette-empty"
+                  style={styles.paletteEmpty}
+                >
+                  No matching files.
+                </div>
+              ) : (
+                visibleQuickOpenFiles.map((entry, idx) => {
+                  const active = idx === activeFileIndex;
+                  return (
+                    <button
+                      key={entry.file.path}
+                      id={`scrinium-file-${idx}`}
+                      className="scrinium-palette-item"
+                      role="option"
+                      aria-selected={active}
+                      data-label={entry.file.name}
+                      data-path={entry.file.path}
+                      data-active={active ? "true" : "false"}
+                      type="button"
+                      onMouseEnter={() => setQuickOpenIndex(idx)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openQuickFileAt(idx);
+                      }}
+                      style={{
+                        ...styles.commandPaletteItem,
+                        background: active
+                          ? "var(--ide-side-active)"
+                          : "transparent",
+                      }}
+                    >
+                      <span>
+                        <MatchText
+                          text={entry.file.name}
+                          indices={entry.nameIndices}
+                        />
+                      </span>
+                      <span
+                        style={{
+                          marginLeft: "auto",
+                          fontSize: 10,
+                          color: "var(--ide-muted)",
+                        }}
+                      >
+                        <MatchText
+                          text={entry.file.path}
+                          indices={entry.pathIndices}
+                        />
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            <div className="scrinium-palette-footer" style={styles.paletteFooter}>
+              <span>
+                {filteredFiles.length} file
+                {filteredFiles.length === 1 ? "" : "s"}
+                {filteredFiles.length > visibleQuickOpenFiles.length
+                  ? ` (showing ${visibleQuickOpenFiles.length})`
+                  : ""}
+              </span>
+              <span>Up/Down navigate - Enter open - Esc close</span>
             </div>
           </div>
         </div>
@@ -4232,6 +4580,28 @@ const styles: Record<string, React.CSSProperties> = {
     alignItems: "center",
     gap: 10,
     transition: "background 0.1s",
+  },
+  paletteMatch: {
+    background: "var(--ide-accent-soft)",
+    color: "var(--ide-accent)",
+    borderRadius: 2,
+    padding: "0 1px",
+  },
+  paletteEmpty: {
+    padding: "14px 16px",
+    fontSize: 12,
+    color: "var(--ide-muted)",
+  },
+  paletteFooter: {
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 12,
+    padding: "6px 12px",
+    borderTop: "1px solid var(--ide-border)",
+    background: "var(--ide-bar)",
+    color: "var(--ide-muted)",
+    fontSize: 10,
   },
   contextMenu: {
     position: "fixed",

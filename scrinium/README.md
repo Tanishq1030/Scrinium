@@ -29,6 +29,7 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
   - **Approval review** — a `require_approval` verdict pauses the write and shows an approval card. **Review Approval…** opens a modal listing the file, rule ids, reason, content SHA-256, and a buffer preview. **Approve & Write** approves the exact pending buffer (even if another tab is active) and writes it; `Escape` closes the modal while keeping the pending hold available.
   - **Policy hot reload** — the policy file is `anchor.policy.toml` at the workspace root. Saving the policy file (or replacing it through Replace All) immediately reloads it for subsequent writes, so lock/unlock and sidecar changes take effect without restarting; switching workspaces also reloads it. Fail-closed/fail-open behavior, timeout, enablement, executable path, and arguments follow the `[audit]` section.
   - **Audit history** — governance events are appended to a per-workspace audit file in the app config directory (up to 500 newest-first entries) and reloaded into the governance panel. **Export** writes a JSON snapshot under `audit-exports/scrinium-audit-<timestamp>.json` containing `{ exportedAtMs, count, entries }`; **Clear** removes the workspace's audit history.
+- **Keyboard-first Command Palette and Quick Open** — `Ctrl+Shift+P` opens the command palette and `Ctrl+P` opens Quick Open with fuzzy subsequence matching over command names, file names, and full workspace paths (whitespace in the query is ignored). Matches are highlighted and ranked: contiguous and boundary matches score higher, open tabs are boosted in Quick Open, and the top 50 files are shown. Use `Up`/`Down` to move the highlighted result with wrap-around, `Enter` to run the command or open the file, and `Escape` to dismiss. Empty queries show every result in a stable order, typing resets the selection to the top result, and both dialogs show explicit empty states. Only one palette overlay is open at a time.
 - **On-demand terminal surface** — the terminal is a separate overlay drawer, collapsed by default and opened with `Ctrl+\``, the status-bar **Terminal** toggle, or the command palette (`Toggle Terminal`). There is no permanent terminal split beside the editor: opening or closing the drawer leaves the editor layout untouched. The drawer has a draggable top resize handle (height persisted), tabs with independent live PTY sessions that keep running while hidden, close-tab controls, and a shell picker for new tabs. Available shells are discovered and validated by the Rust host (`list_terminal_shells`): Windows offers PowerShell, Command Prompt, and Git Bash (resolved to a real Git for Windows `bash.exe`, not the WSL launcher); Unix offers `bash`, `zsh`, and `sh` from `PATH` or standard bin directories. New PTYs start in the active workspace root with `TERM=xterm-256color`, resize with the drawer, and are killed when their tab, drawer, or workspace closes. While the terminal has focus, keystrokes go to the terminal instead of the editor shortcuts (only `Ctrl+\`` is intercepted to toggle the drawer).
 - **IDE shell** — activity bar (Explorer, Search, Governance, Settings), collapsible/resizable sidebar, multi-tab editor, governance/problems panel, status bar, command palette (`Ctrl+Shift+P`), quick open (`Ctrl+P`), and modal prompts.
 
@@ -40,8 +41,8 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
 | `Ctrl+Shift+S` | Save As... |
 | `Ctrl+W` | Close active tab (prompts when the tab has unsaved changes) |
 | `Ctrl+N` | New file |
-| `Ctrl+P` | Quick open file |
-| `Ctrl+Shift+P` | Toggle command palette |
+| `Ctrl+P` | Quick open file (fuzzy search, `Up`/`Down` + `Enter`) |
+| `Ctrl+Shift+P` | Toggle command palette (fuzzy search, `Up`/`Down` + `Enter`) |
 | `Ctrl+F` | Find in current file (Monaco find widget) |
 | `Ctrl+Shift+F` | Focus workspace Search sidebar (reopens a collapsed sidebar) |
 | `Ctrl+Shift+O` | Switch workspace |
@@ -105,6 +106,7 @@ npm run e2e:features      # search, filters, lazy explorer, replace, policy hot 
 npm run e2e:dirty         # Ctrl+W, Save/Discard/Cancel, workspace-switch guard, blocked saves, palette Close Tab
 npm run e2e:workspace     # workspace picker, tab isolation, language mappings, SVG/media/binary/PDF previews, governance layers
 npm run e2e:terminal      # overlay terminal surface: toggles, shell picker, live PTY tabs, workspace cwd, teardown on close/switch
+npm run e2e:palette       # command palette + quick open: fuzzy matching, ranking, arrows/Enter/Escape, empty states
 npm run e2e:release       # production-build smoke test (DOM + IPC, bundled sidecar) on a running release binary
 ```
 
@@ -121,7 +123,7 @@ The repository-root `.github/workflows/ci.yml` has two jobs (each runs with `scr
 
 ## Architecture
 
-- **Frontend (`src/`)**: React + TypeScript shell in `App.tsx`, Monaco bundled locally via `lib/monacoSetup.ts`, and a single IPC boundary in `lib/ipc.ts` that selects either the Tauri `invoke` transport or the browser mock.
+- **Frontend (`src/`)**: React + TypeScript shell in `App.tsx`, Monaco bundled locally via `lib/monacoSetup.ts`, fuzzy match highlighting helpers in `lib/palette.ts`, and a single IPC boundary in `lib/ipc.ts` that selects either the Tauri `invoke` transport or the browser mock.
 - **Rust host (`src-tauri/`)**: `AppState` snapshots `(root, Policy, resource_dir)` together under one short lock. Filesystem and sidecar IO happen outside locks, so slow reads or sidecar calls never hold the workspace lock across IPC. Policy checks avoid panics and persisted settings/audit updates are serialized through a persistence lock.
 - **Yggdrasil explorer**: receives workspace nodes from the host and reports actions through callbacks only; it has no filesystem or Tauri access of its own. Lazy folder expansion fetches direct children through a callback and merges them into the tree.
 - **IPC commands**: `get_workspace_info`, `open_workspace`, `get_recent_workspaces`, `get_session_state`, `save_session_state`, `get_audit_history`, `append_audit_history`, `clear_audit_history`, `export_audit_history`, `list_workspace_files`, `list_workspace_folder`, `search_workspace_files`, `replace_workspace_files`, `read_workspace_file`, `read_workspace_file_bytes`, `write_workspace_file`, `create_workspace_folder`, `rename_workspace_entry`, `delete_workspace_entry`, `list_terminal_shells`, and the `pty_*` terminal surface commands (`pty_spawn`, `pty_write`, `pty_resize`, `pty_kill`). `pty_spawn` runs the requested shell id in the active workspace root and streams output through `pty:output` / `pty:exit` events.

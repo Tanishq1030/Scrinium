@@ -55,6 +55,7 @@ export const DIRTY_FIXTURE_2 = path.join(E2E_ROOT, "dirty-ws2");
 export const WORKSPACE_FIXTURE = path.join(E2E_ROOT, "e2e-workspace");
 export const TERMINAL_FIXTURE = path.join(E2E_ROOT, "terminal-workspace");
 export const TERMINAL_ALT_FIXTURE = path.join(E2E_ROOT, "terminal-alt");
+export const PALETTE_FIXTURE = path.join(E2E_ROOT, "palette-workspace");
 
 export const SIDECAR_RELATIVE =
   process.platform === "win32"
@@ -282,6 +283,46 @@ export function buildTerminalFixture() {
     ].join("\n")
   );
   write(TERMINAL_ALT_FIXTURE, "alt.txt", "terminal alt fixture\n");
+}
+
+/** Small workspace with predictable names for palette/quick-open ranking. */
+export function buildPaletteFixture() {
+  resetDir(PALETTE_FIXTURE);
+  write(
+    PALETTE_FIXTURE,
+    "anchor.policy.toml",
+    [
+      "# E2E palette workspace policy",
+      "max_delete_ratio = 1.0",
+      'locked_patterns = [".env", "*.env"]',
+      "",
+      "[audit]",
+      "sidecarEnabled = false",
+      "",
+    ].join("\n")
+  );
+  write(PALETTE_FIXTURE, "notes.txt", "palette fixture notes\n");
+  write(
+    PALETTE_FIXTURE,
+    "src/apple.ts",
+    'export const apple = "PALETTE_APPLE";\n'
+  );
+  write(
+    PALETTE_FIXTURE,
+    "src/banana.ts",
+    'export const banana = "PALETTE_BANANA";\n'
+  );
+  write(
+    PALETTE_FIXTURE,
+    "src/strawberry.ts",
+    'export const strawberry = "PALETTE_STRAWBERRY";\n'
+  );
+  write(
+    PALETTE_FIXTURE,
+    "src/components/Button.tsx",
+    'export const button = "PALETTE_BUTTON";\n'
+  );
+  write(PALETTE_FIXTURE, "docs/guide.md", "# Palette Guide\n");
 }
 
 export function removeFixtures() {
