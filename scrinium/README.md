@@ -1,5 +1,7 @@
 # Scrinium
 
+[![CI](https://github.com/Tanishq1030/Scrinium/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Tanishq1030/Scrinium/actions/workflows/ci.yml)
+
 Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace explorer, local Monaco editor, workspace content search and replace, governance/audit console, and native media previews for the files in your project. The terminal is a separate product surface, so there is no permanent terminal split competing with the editor.
 
 ## Features

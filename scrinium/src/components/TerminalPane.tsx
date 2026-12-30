@@ -15,7 +15,10 @@ interface TerminalPaneProps {
 export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onResizeRef = useRef(onResize);
-  onResizeRef.current = onResize;
+
+  useEffect(() => {
+    onResizeRef.current = onResize;
+  }, [onResize]);
 
   useEffect(() => {
     const el = containerRef.current;
