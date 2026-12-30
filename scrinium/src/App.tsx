@@ -3403,7 +3403,6 @@ export default function App() {
                       data-label={cmd.label}
                       data-active={active ? "true" : "false"}
                       type="button"
-                      onMouseEnter={() => setCommandPaletteIndex(idx)}
                       onClick={(e) => {
                         e.stopPropagation();
                         runCommandAt(idx);
@@ -3542,7 +3541,6 @@ export default function App() {
                       data-path={entry.file.path}
                       data-active={active ? "true" : "false"}
                       type="button"
-                      onMouseEnter={() => setQuickOpenIndex(idx)}
                       onClick={(e) => {
                         e.stopPropagation();
                         openQuickFileAt(idx);
