@@ -7,6 +7,7 @@ import {
 } from "react";
 import Editor, { type Monaco } from "@monaco-editor/react";
 import FilePreview from "./components/FilePreview";
+import { TerminalDrawer } from "./components/TerminalDrawer";
 import YggdrasilExplorer, {
   type WorkspaceNode,
 } from "./components/YggdrasilExplorer";
@@ -365,6 +366,7 @@ export default function App() {
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [commandPaletteQuery, setCommandPaletteQuery] = useState("");
+  const [terminalOpen, setTerminalOpen] = useState(false);
   const [quickOpenOpen, setQuickOpenOpen] = useState(false);
   const [quickOpenQuery, setQuickOpenQuery] = useState("");
   const [findRequest, setFindRequest] = useState(0);
@@ -1136,6 +1138,8 @@ export default function App() {
     }
   }, [auditBusy, auditLog]);
 
+  const closeTerminal = useCallback(() => setTerminalOpen(false), []);
+
   const handleClearAudit = useCallback(async () => {
     if (auditBusy) return;
     setAuditBusy("clear");
@@ -1209,6 +1213,7 @@ export default function App() {
     setQuickOpenQuery("");
     setCommandPaletteOpen(false);
     setCommandPaletteQuery("");
+    setTerminalOpen(false);
     setPathPrompt(null);
     setPathPromptError(null);
     setDeleteTarget(null);
@@ -1781,6 +1786,25 @@ export default function App() {
             setWorkspacePromptError(null);
           }
         }
+        return;
+      }
+      // Terminal drawer overlay toggle (Ctrl+`)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === "`" || e.code === "Backquote")
+      ) {
+        e.preventDefault();
+        setTerminalOpen((open) => !open);
+        return;
+      }
+      // The focused terminal owns its keystrokes (Ctrl+C, Ctrl+D, Escape, ...).
+      if (
+        (e.target instanceof Element &&
+          e.target.closest(".scrinium-terminal-drawer") !== null) ||
+        document.activeElement?.closest(".scrinium-terminal-drawer") != null
+      ) {
         return;
       }
       // Switch workspace
@@ -2800,7 +2824,7 @@ export default function App() {
           </div>
 
           {/* Editor Mount */}
-          <div style={styles.editorMount}>
+          <div className="scrinium-editor-mount" style={styles.editorMount}>
             {activeTab ? (
               activeTab.kind !== "text" ? (
                 <FilePreview
@@ -3001,6 +3025,8 @@ export default function App() {
         </div>
       </section>
 
+      {terminalOpen && <TerminalDrawer onClose={closeTerminal} />}
+
       {/* ===================== Status Bar ===================== */}
       <footer style={styles.statusBar}>
         <div style={styles.statusLeft}>
@@ -3052,6 +3078,28 @@ export default function App() {
                 }`
               : "guarded"}
           </span>
+          <button
+            type="button"
+            className="scrinium-terminal-toggle"
+            onClick={() => setTerminalOpen((open) => !open)}
+            aria-pressed={terminalOpen}
+            style={{
+              ...styles.statusBtn,
+              width: "auto",
+              padding: "0 6px",
+              fontSize: 10,
+              fontWeight: 600,
+              ...(terminalOpen
+                ? {
+                    background: "var(--ide-accent)",
+                    color: "var(--ide-accent-fg)",
+                  }
+                : {}),
+            }}
+            title="Toggle Terminal (Ctrl+`)"
+          >
+            Terminal
+          </button>
           <button
             type="button"
             onClick={() => setCommandPaletteOpen(!commandPaletteOpen)}
@@ -3119,6 +3167,11 @@ export default function App() {
                 },
                 { label: "Search in Files", action: () => openWorkspaceSearch(), hint: "Ctrl+Shift+F" },
                 { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
+                {
+                  label: "Toggle Terminal",
+                  action: () => setTerminalOpen((open) => !open),
+                  hint: "Ctrl+`",
+                },
                 ...THEMES.map((t) => ({
                   label: `Theme: ${t.name}`,
                   action: () => setThemeId(t.id),

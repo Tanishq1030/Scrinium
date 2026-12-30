@@ -427,6 +427,7 @@ pub fn run() {
             commands::create_workspace_folder,
             commands::rename_workspace_entry,
             commands::delete_workspace_entry,
+            commands::list_terminal_shells,
             commands::pty_spawn,
             commands::pty_write,
             commands::pty_resize,

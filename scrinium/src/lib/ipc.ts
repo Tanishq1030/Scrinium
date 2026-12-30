@@ -18,9 +18,15 @@ export interface WriteApproval {
   contentSha256: string;
 }
 
+export interface TerminalShell {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
 export interface PtySpawnRequest {
   sessionId: string;
-  program: "cmd.exe" | "powershell.exe" | "git-bash";
+  program: string;
   cols: number;
   rows: number;
 }
@@ -150,6 +156,7 @@ export interface ScriniumIpc {
   createWorkspaceFolder(path: string): Promise<WriteVerdict>;
   renameWorkspaceEntry(oldPath: string, newPath: string): Promise<WriteVerdict>;
   deleteWorkspaceEntry(path: string): Promise<WriteVerdict>;
+  listTerminalShells(): Promise<TerminalShell[]>;
   ptySpawn(req: PtySpawnRequest): Promise<void>;
   ptyWrite(sessionId: string, data: string): Promise<void>;
   ptyResize(sessionId: string, cols: number, rows: number): Promise<void>;
@@ -938,6 +945,14 @@ const mockIpc: ScriniumIpc = {
     return mockAllow("layer-1");
   },
 
+  async listTerminalShells(): Promise<TerminalShell[]> {
+    return [
+      { id: "powershell.exe", label: "PowerShell", isDefault: true },
+      { id: "cmd.exe", label: "Command Prompt", isDefault: false },
+      { id: "git-bash", label: "Git Bash", isDefault: false },
+    ];
+  },
+
   async ptySpawn(): Promise<void> {
     // Browser mode uses TerminalPane's local mock PTY.
   },
@@ -1122,6 +1137,10 @@ const tauriIpc: ScriniumIpc = {
       { relPath: normalized }
     );
     return normalizeWriteVerdict(normalized, res);
+  },
+
+  async listTerminalShells(): Promise<TerminalShell[]> {
+    return tauriInvoke<TerminalShell[]>("list_terminal_shells");
   },
 
   async ptySpawn(req: PtySpawnRequest): Promise<void> {

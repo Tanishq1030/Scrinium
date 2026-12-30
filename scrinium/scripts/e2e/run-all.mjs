@@ -11,6 +11,7 @@ const suites = [
   "workspace-features.mjs",
   "dirty-buffer.mjs",
   "workspace-media-language.mjs",
+  "terminal-surface.mjs",
 ];
 
 let failed = false;

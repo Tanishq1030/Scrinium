@@ -2510,6 +2510,11 @@ pub async fn read_workspace_file_bytes(
 }
 
 #[tauri::command]
+pub async fn list_terminal_shells() -> Vec<crate::pty::TerminalShell> {
+    crate::pty::available_shells()
+}
+
+#[tauri::command]
 pub async fn pty_spawn(
     session_id: String,
     program: String,
@@ -2517,8 +2522,9 @@ pub async fn pty_spawn(
     rows: u16,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let cwd = state.snapshot_workspace()?.root;
     let pty = state.pty.lock().map_err(|e| format!("PTY lock error: {}", e))?;
-    pty.spawn(session_id, program, cols, rows)
+    pty.spawn(session_id, program, cols, rows, Some(cwd))
         .map_err(|e| format!("Failed to spawn PTY: {}", e))
 }
 

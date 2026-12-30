@@ -53,6 +53,8 @@ export const GOVERNANCE_FIXTURE = path.join(E2E_ROOT, "governance-workspace");
 export const DIRTY_FIXTURE_1 = path.join(E2E_ROOT, "dirty-ws1");
 export const DIRTY_FIXTURE_2 = path.join(E2E_ROOT, "dirty-ws2");
 export const WORKSPACE_FIXTURE = path.join(E2E_ROOT, "e2e-workspace");
+export const TERMINAL_FIXTURE = path.join(E2E_ROOT, "terminal-workspace");
+export const TERMINAL_ALT_FIXTURE = path.join(E2E_ROOT, "terminal-alt");
 
 export const SIDECAR_RELATIVE =
   process.platform === "win32"
@@ -246,6 +248,40 @@ export function buildDirtyFixtures() {
     ].join("\n")
   );
   write(DIRTY_FIXTURE_2, "c.txt", "gamma\n");
+}
+
+/** Small isolated workspace for the on-demand terminal surface. */
+export function buildTerminalFixture() {
+  resetDir(TERMINAL_FIXTURE);
+  write(
+    TERMINAL_FIXTURE,
+    "anchor.policy.toml",
+    [
+      "# E2E terminal workspace policy",
+      "max_delete_ratio = 1.0",
+      'locked_patterns = [".env", "*.env"]',
+      "",
+      "[audit]",
+      "sidecarEnabled = false",
+      "",
+    ].join("\n")
+  );
+  write(TERMINAL_FIXTURE, "notes.txt", "terminal fixture\n");
+  resetDir(TERMINAL_ALT_FIXTURE);
+  write(
+    TERMINAL_ALT_FIXTURE,
+    "anchor.policy.toml",
+    [
+      "# E2E terminal alt workspace policy",
+      "max_delete_ratio = 1.0",
+      'locked_patterns = [".env", "*.env"]',
+      "",
+      "[audit]",
+      "sidecarEnabled = false",
+      "",
+    ].join("\n")
+  );
+  write(TERMINAL_ALT_FIXTURE, "alt.txt", "terminal alt fixture\n");
 }
 
 export function removeFixtures() {

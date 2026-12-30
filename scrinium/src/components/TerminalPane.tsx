@@ -4,17 +4,23 @@ import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { scriniumIpc, type UnlistenFn } from "../lib/ipc";
 
-export type ShellProgram = "cmd.exe" | "powershell.exe" | "git-bash";
-
 interface TerminalPaneProps {
   sessionId: string;
-  program: ShellProgram;
+  program: string;
+  active?: boolean;
   onResize?: (cols: number, rows: number) => void;
 }
 
-export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps) {
+export function TerminalPane({
+  sessionId,
+  program,
+  active = true,
+  onResize,
+}: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const onResizeRef = useRef(onResize);
+  const fitRef = useRef<((notifyBackend: boolean) => void) | null>(null);
+  const focusRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     onResizeRef.current = onResize;
@@ -47,9 +53,11 @@ export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
     term.open(el);
+    focusRef.current = () => term.focus();
 
     const syncSize = (notifyBackend: boolean) => {
       if (disposed) return;
+      if (el.clientWidth === 0 || el.clientHeight === 0) return;
       fitAddon.fit();
       const cols = term.cols;
       const rows = term.rows;
@@ -61,11 +69,11 @@ export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps
         void scriniumIpc.ptyResize(sessionId, cols, rows).catch(() => {});
       }
     };
+    fitRef.current = syncSize;
 
     // Mock-only line buffer (ignored in Tauri mode where raw keystrokes go to portable-pty)
     let lineBuffer = "";
-    const writeMockPrompt = () =>
-      term.write(`D:\\Scrinium\\scrinium> `);
+    const writeMockPrompt = () => term.write("scrinium> ");
 
     const inputDisposable = term.onData((data) => {
       if (isTauri) {
@@ -122,6 +130,10 @@ export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps
             term.write(payload.data);
           }
         });
+        if (disposed) {
+          unlistenOutput();
+          return;
+        }
 
         unlistenExit = await scriniumIpc.onPtyExit((payload) => {
           if (!disposed && payload.sessionId === sessionId) {
@@ -130,8 +142,11 @@ export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps
             );
           }
         });
-
-        if (disposed) return;
+        if (disposed) {
+          unlistenOutput();
+          unlistenExit();
+          return;
+        }
 
         await scriniumIpc.ptySpawn({
           sessionId,
@@ -156,13 +171,25 @@ export function TerminalPane({ sessionId, program, onResize }: TerminalPaneProps
       if (isTauri) {
         void scriniumIpc.ptyKill(sessionId).catch(() => {});
       }
+      fitRef.current = null;
+      focusRef.current = null;
       term.dispose();
     };
   }, [sessionId, program]);
 
+  useEffect(() => {
+    if (!active) return;
+    const raf = requestAnimationFrame(() => {
+      fitRef.current?.(true);
+      focusRef.current?.();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+
   return (
     <div
       ref={containerRef}
+      className="scrinium-terminal-xterm-host"
       style={{
         width: "100%",
         height: "100%",
