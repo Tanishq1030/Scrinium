@@ -63,6 +63,46 @@ interface OpenTab {
   pinned: boolean;
 }
 
+/** A single editor split pane containing its own tab strip. */
+interface TabGroup {
+  id: string;
+  tabs: OpenTab[];
+  activeTabId: string | null;
+}
+
+/** Split tree node — either a leaf (TabGroup) or a branch with two children. */
+type SplitNode =
+  | { type: "leaf"; group: TabGroup }
+  | {
+      type: "branch";
+      direction: "horizontal" | "vertical";
+      /** 0..1 ratio of primary (first) child size. */
+      ratio: number;
+      primary: SplitNode;
+      secondary: SplitNode;
+    };
+
+function createEmptyGroup(): TabGroup {
+  return { id: crypto.randomUUID(), tabs: [], activeTabId: null };
+}
+
+function createLeaf(group: TabGroup): SplitNode {
+  return { type: "leaf", group };
+}
+
+// Used in future PRs for programmatic splits
+function createBranch(
+  direction: "horizontal" | "vertical",
+  primary: SplitNode,
+  secondary: SplitNode,
+  ratio = 0.5
+): SplitNode {
+  return { type: "branch", direction, ratio, primary, secondary };
+}
+
+// Suppress unused function warnings (used in later PRs)
+void { createEmptyGroup, createLeaf, createBranch };
+
 interface PendingApproval {
   path: string;
   sha256: string;
