@@ -769,6 +769,101 @@ export default function App() {
     setFileTree((prev) => attachFolderChildren(prev, normalized, children));
   }, []);
 
+  /** Find the leaf group containing a tab with the given path, or the focused group. */
+  function findGroupForPath(path: string): TabGroup | null {
+    for (const group of allLeafGroups) {
+      if (group.tabs.some((t) => t.path === path)) return group;
+    }
+    return focusedGroup;
+  }
+
+  /** Add a tab to a specific group, or the focused group if none specified. */
+  function addTabToGroup(tab: OpenTab, targetGroup?: TabGroup) {
+    const group = targetGroup ?? focusedGroup;
+    if (!group) return;
+    setSplitRoot((root) =>
+      updateGroupTabs(root, group.id, (tabs) =>
+        tabs.some((t) => t.path === tab.path) ? tabs : [...tabs, tab]
+      )
+    );
+  }
+
+  /** Set the active tab in a specific group. */
+  function setGroupActiveTab(groupId: string, tabId: string | null) {
+    setSplitRoot((root) =>
+      updateGroupActiveTab(root, groupId, tabId)
+    );
+  }
+
+  /** Update tabs in a group by group ID. */
+  function updateGroupTabs(
+    node: SplitNode,
+    groupId: string,
+    fn: (tabs: OpenTab[]) => OpenTab[]
+  ): SplitNode {
+    if (node.type === "leaf") {
+      if (node.group.id === groupId) {
+        return { ...node, group: { ...node.group, tabs: fn(node.group.tabs) } };
+      }
+      return node;
+    }
+    return {
+      ...node,
+      primary: updateGroupTabs(node.primary, groupId, fn),
+      secondary: updateGroupTabs(node.secondary, groupId, fn),
+    };
+  }
+
+  /** Update activeTabId in a group by group ID. */
+  function updateGroupActiveTab(
+    node: SplitNode,
+    groupId: string,
+    activeTabId: string | null
+  ): SplitNode {
+    if (node.type === "leaf") {
+      if (node.group.id === groupId) {
+        return { ...node, group: { ...node.group, activeTabId } };
+      }
+      return node;
+    }
+    return {
+      ...node,
+      primary: updateGroupActiveTab(node.primary, groupId, activeTabId),
+      secondary: updateGroupActiveTab(node.secondary, groupId, activeTabId),
+    };
+  }
+
+  /** Replace all tabs in a group. */
+  function replaceGroupTabs(groupId: string, newTabs: OpenTab[]) {
+    setSplitRoot((root) =>
+      updateGroupTabs(root, groupId, () => newTabs)
+    );
+  }
+
+  /** Remove a tab from its group. Empty groups are kept. */
+  function removeTabFromGroup(tabId: string) {
+    setSplitRoot((root) => removeTabFromGroupRecursive(root, tabId));
+  }
+
+  function removeTabFromGroupRecursive(node: SplitNode, tabId: string): SplitNode {
+    if (node.type === "leaf") {
+      const newTabs = node.group.tabs.filter((t) => t.id !== tabId);
+      let newActive = node.group.activeTabId;
+      if (node.group.activeTabId === tabId) {
+        newActive = newTabs.length > 0 ? newTabs[newTabs.length - 1].id : null;
+      }
+      return { ...node, group: { ...node.group, tabs: newTabs, activeTabId: newActive } };
+    }
+    return {
+      ...node,
+      primary: removeTabFromGroupRecursive(node.primary, tabId),
+      secondary: removeTabFromGroupRecursive(node.secondary, tabId),
+    };
+  }
+
+  // Suppress unused warnings (used in PR 4+)
+  void { findGroupForPath, addTabToGroup, setGroupActiveTab, replaceGroupTabs, removeTabFromGroup };
+
   const openFile = useCallback(
     async (relPath: string, reveal?: { line: number; column: number }) => {
       const trimmed = normalizeRelPath(relPath);
