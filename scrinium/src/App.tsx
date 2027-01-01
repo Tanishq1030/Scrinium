@@ -491,6 +491,12 @@ export default function App() {
   const [fileTree, setFileTree] = useState<WorkspaceNode[]>([]);
   const [tabs, setTabs] = useState<OpenTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  const [splitRoot, setSplitRoot] = useState<SplitNode>(() =>
+    createLeaf(createEmptyGroup())
+  );
+  const [focusedLeafId, setFocusedLeafId] = useState<string | null>(null);
+  // Suppress unused setter warnings (used in later PRs)
+  void { setSplitRoot, setFocusedLeafId };
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -553,6 +559,38 @@ export default function App() {
     [dirtyTabs]
   );
   const isDirty = activeTab ? activeTab.dirty : false;
+
+  /** Collect all leaf groups from the split tree (for future PRs). */
+  const allLeafGroups = useMemo(() => {
+    const groups: TabGroup[] = [];
+    function walk(node: SplitNode) {
+      if (node.type === "leaf") {
+        groups.push(node.group);
+      } else {
+        walk(node.primary);
+        walk(node.secondary);
+      }
+    }
+    walk(splitRoot);
+    return groups;
+  }, [splitRoot]);
+
+  /** All tabs across all groups (for future PRs). */
+  const allTabs = useMemo(
+    () => allLeafGroups.flatMap((g) => g.tabs),
+    [allLeafGroups]
+  );
+
+  /** The currently focused group (leaf containing focusedLeafId) or the first group (for future PRs). */
+  const focusedGroup = useMemo(() => {
+    if (focusedLeafId) {
+      return allLeafGroups.find((g) => g.id === focusedLeafId) ?? allLeafGroups[0] ?? null;
+    }
+    return allLeafGroups[0] ?? null;
+  }, [allLeafGroups, focusedLeafId]);
+
+  // Suppress unused derived state warnings (used in later PRs)
+  void { allTabs, focusedGroup };
   const fileSearchMatchCount = useMemo(
     () =>
       fileSearchResponse?.results.reduce(
