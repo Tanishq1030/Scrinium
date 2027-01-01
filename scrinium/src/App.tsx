@@ -1118,22 +1118,15 @@ export default function App() {
 
   const closeTabNow = useCallback(
     (tabId: string) => {
-      setTabs((prev) => {
-        const next = prev.filter((t) => t.id !== tabId);
-        if (activeTabId === tabId) {
-          const fallback = next[next.length - 1]?.id ?? null;
-          setActiveTabId(fallback);
-        }
-        return next;
-      });
+      removeTabFromGroup(tabId);
     },
-    [activeTabId]
+    []
   );
 
   const closeTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
       if (e) e.stopPropagation();
-      const target = tabs.find((t) => t.id === tabId);
+      const target = allTabs.find((t) => t.id === tabId);
       if (target?.dirty) {
         setUnsavedBusy(null);
         setUnsavedConfirm({ kind: "closeTab", tabId });
@@ -1141,33 +1134,45 @@ export default function App() {
       }
       closeTabNow(tabId);
     },
-    [tabs, closeTabNow]
+    [allTabs, closeTabNow]
   );
 
   const updateActiveContent = useCallback(
     (next: string) => {
-      if (!activeTabId) return;
-      setTabs((prev) =>
-        prev.map((t) =>
-          t.id === activeTabId
-            ? { ...t, content: next, dirty: next !== t.savedContent }
-            : t
-        )
-      );
-      if (pendingApproval && pendingApproval.path === activeTab?.path) {
+      if (!activeTab) return;
+      // Find which group contains the active tab and update it there
+      for (const group of allLeafGroups) {
+        const idx = group.tabs.findIndex((t) => t.id === activeTab.id);
+        if (idx >= 0) {
+          addTabToGroup(
+            { ...group.tabs[idx], content: next, dirty: next !== group.tabs[idx].savedContent },
+            group
+          );
+          break;
+        }
+      }
+      if (pendingApproval && pendingApproval.path === activeTab.path) {
         setPendingApproval(null);
       }
     },
-    [activeTabId, activeTab?.path, pendingApproval]
+    // addTabToGroup is a stable module-level function
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeTab, allLeafGroups, pendingApproval]
   );
 
   const setTabViewMode = useCallback(
     (tabId: string, viewMode: OpenTab["viewMode"]) => {
-      setTabs((prev) =>
-        prev.map((t) => (t.id === tabId ? { ...t, viewMode } : t))
-      );
+      for (const group of allLeafGroups) {
+        const idx = group.tabs.findIndex((t) => t.id === tabId);
+        if (idx >= 0) {
+          addTabToGroup({ ...group.tabs[idx], viewMode }, group);
+          break;
+        }
+      }
     },
-    []
+    // addTabToGroup is a stable module-level function
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allLeafGroups]
   );
 
   const saveTab = useCallback(
@@ -1209,27 +1214,30 @@ export default function App() {
         if (verdict.allowed) {
           setPendingApproval(null);
           removeDiagnostic(path);
-          setTabs((prev) =>
-            prev.map((t) => {
-              if (t.id !== tab.id) return t;
-              const info = getFileType(path);
-              const language = info.kind === "text" ? info.language : "plaintext";
-              return {
-                ...t,
-                id: path,
-                path,
-                kind: "text" as const,
-                language,
-                fileLabel:
-                  info.kind === "text" ? fileTypeLabel(path) : "plaintext",
-                mime: "text/plain",
-                viewMode: info.isSvg ? t.viewMode : "source",
-                savedContent: tab.content,
-                dirty: t.content !== tab.content,
-              };
-            })
-          );
-          setActiveTabId((current) => (current === tab.id ? path : current));
+          const info = getFileType(path);
+          const language = info.kind === "text" ? info.language : "plaintext";
+          const updatedTab: OpenTab = {
+            ...tab,
+            id: path,
+            path,
+            kind: "text" as const,
+            language,
+            fileLabel:
+              info.kind === "text" ? fileTypeLabel(path) : "plaintext",
+            mime: "text/plain",
+            viewMode: info.isSvg ? tab.viewMode : "source",
+            savedContent: tab.content,
+            dirty: tab.content !== tab.content,
+          };
+          // Update the tab in its group
+          for (const group of allLeafGroups) {
+            const idx = group.tabs.findIndex((t) => t.id === tab.id);
+            if (idx >= 0) {
+              addTabToGroup(updatedTab, group);
+              setGroupActiveTab(group.id, path);
+              break;
+            }
+          }
           if (path === "anchor.policy.toml") {
             // Refresh WorkspaceInfo so policyPath reflects a newly created file.
             void scriniumIpc
@@ -1296,6 +1304,8 @@ export default function App() {
         return null;
       }
     },
+    // addTabToGroup, setGroupActiveTab, allLeafGroups are stable module-level functions/state
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       pendingApproval,
       removeDiagnostic,
@@ -1316,12 +1326,21 @@ export default function App() {
   const approvePending = useCallback(async () => {
     if (!pendingApproval) return;
     const path = normalizeRelPath(pendingApproval.path);
-    const tab = tabs.find((t) => t.path === path && t.kind === "text");
+    const tab = allTabs.find((t) => t.path === path && t.kind === "text");
     if (!tab) return;
     setApprovalReviewOpen(false);
-    setActiveTabId(tab.id);
+    // Focus the group containing this tab
+    const group = findGroupForPath(path);
+    if (group) {
+      setFocusedLeafId(group.id);
+      setGroupActiveTab(group.id, tab.id);
+    }
     await saveTab(tab, path, { approveOverride: true });
-  }, [pendingApproval, tabs, saveTab]);
+  },
+  // findGroupForPath, setFocusedLeafId, setGroupActiveTab are stable module-level functions
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  [pendingApproval, allTabs, saveTab]
+);
 
   const openPolicyFile = useCallback(() => {
     if (workspaceInfo?.policyPath) {
