@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -40,6 +41,7 @@ import {
   saveThemeId,
   type ThemeId,
 } from "./theme";
+import * as tree from "./lib/splitTree";
 
 /* ------------------------------------------------------------------ */
 /* Types                                                              */
@@ -61,63 +63,6 @@ interface OpenTab {
   fileLabel: string;
   dirty: boolean;
   pinned: boolean;
-}
-
-/** A single editor split pane containing its own tab strip. */
-interface TabGroup {
-  id: string;
-  tabs: OpenTab[];
-  activeTabId: string | null;
-}
-
-/** Split tree node — either a leaf (TabGroup) or a branch with two children. */
-type SplitNode =
-  | { type: "leaf"; group: TabGroup }
-  | {
-      type: "branch";
-      direction: "horizontal" | "vertical";
-      /** 0..1 ratio of primary (first) child size. */
-      ratio: number;
-      primary: SplitNode;
-      secondary: SplitNode;
-    };
-
-function createEmptyGroup(): TabGroup {
-  return { id: crypto.randomUUID(), tabs: [], activeTabId: null };
-}
-
-function createLeaf(group: TabGroup): SplitNode {
-  return { type: "leaf", group };
-}
-
-// Used in future PRs for programmatic splits
-function createBranch(
-  direction: "horizontal" | "vertical",
-  primary: SplitNode,
-  secondary: SplitNode,
-  ratio = 0.5
-): SplitNode {
-  return { type: "branch", direction, ratio, primary, secondary };
-}
-
-// Suppress unused function warnings (used in later PRs)
-void { createBranch };
-
-/** Update the primary (first) leaf. Splitting is not enabled yet. */
-function updatePrimaryGroup(
-  node: SplitNode,
-  update: (group: TabGroup) => TabGroup
-): SplitNode {
-  if (node.type === "leaf") {
-    const group = update(node.group);
-    return group === node.group ? node : { ...node, group };
-  }
-  const primary = updatePrimaryGroup(node.primary, update);
-  return primary === node.primary ? node : { ...node, primary };
-}
-
-function primaryGroup(node: SplitNode): TabGroup {
-  return node.type === "leaf" ? node.group : primaryGroup(node.primary);
 }
 
 interface PendingApproval {
@@ -506,34 +451,62 @@ export default function App() {
 
   // File & tab state
   const [fileTree, setFileTree] = useState<WorkspaceNode[]>([]);
-  // The split tree is the only place tab state lives.
-  const [splitRoot, setSplitRoot] = useState<SplitNode>(() =>
-    createLeaf(createEmptyGroup())
-  );
-  const { tabs, activeTabId } = primaryGroup(splitRoot);
-  const setTabs = useCallback((action: React.SetStateAction<OpenTab[]>) => {
-    setSplitRoot((root) =>
-      updatePrimaryGroup(root, (group) => {
-        const next =
-          typeof action === "function" ? action(group.tabs) : action;
-        return next === group.tabs ? group : { ...group, tabs: next };
-      })
+  // The split tree is the only place tab state lives. `tabs` spans all panes;
+  // `activeTabId` belongs to the focused pane.
+  const [layout, setLayout] = useState(() => tree.emptyLayout<OpenTab>());
+  const paneGroups = useMemo(() => tree.groups(layout.root), [layout.root]);
+  const tabs = useMemo(() => paneGroups.flatMap((g) => g.tabs), [paneGroups]);
+  const activeTabId =
+    paneGroups.find((g) => g.id === layout.focus)?.activeTabId ?? null;
+  /** map/filter updates, applied to every pane. Use addTab to append. */
+  const setTabs = useCallback((update: (tabs: OpenTab[]) => OpenTab[]) => {
+    setLayout((l) => ({
+      ...l,
+      root: tree.mapGroups(l.root, (g) => {
+        const next = update(g.tabs);
+        let active = g.activeTabId;
+        if (active && !next.some((t) => t.id === active)) {
+          const index = g.tabs.findIndex((t) => t.id === active);
+          active =
+            (next.length === g.tabs.length ? next[index] : next[next.length - 1])
+              ?.id ?? null;
+        }
+        return { ...g, tabs: next, activeTabId: active };
+      }),
+    }));
+  }, []);
+  const addTab = useCallback((tab: OpenTab) => {
+    setLayout((l) =>
+      tree.groups(l.root).some((g) => g.tabs.some((t) => t.path === tab.path))
+        ? l
+        : {
+            ...l,
+            root: tree.mapGroups(l.root, (g) =>
+              g.id === l.focus ? { ...g, tabs: [...g.tabs, tab] } : g
+            ),
+          }
     );
   }, []);
-  const setActiveTabId = useCallback(
-    (action: React.SetStateAction<string | null>) => {
-      setSplitRoot((root) =>
-        updatePrimaryGroup(root, (group) => {
-          const next =
-            typeof action === "function" ? action(group.activeTabId) : action;
-          return next === group.activeTabId
-            ? group
-            : { ...group, activeTabId: next };
-        })
-      );
-    },
-    []
-  );
+  /** Activate a tab and focus whichever pane holds it. */
+  const setActiveTabId = useCallback((id: string) => {
+    setLayout((l) => {
+      const owner = tree
+        .groups(l.root)
+        .find((g) => g.tabs.some((t) => t.id === id));
+      if (!owner) return l;
+      return {
+        focus: owner.id,
+        root: tree.mapGroups(l.root, (g) =>
+          g.id === owner.id ? { ...g, activeTabId: id } : g
+        ),
+      };
+    });
+  }, []);
+  const focusRef = useRef(layout.focus);
+  useLayoutEffect(() => {
+    focusRef.current = layout.focus;
+  }, [layout.focus]);
+  const paneEditors = useRef(new Map<string, any>());
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -815,9 +788,7 @@ export default function App() {
           dirty: false,
           pinned: false,
         };
-        setTabs((prev) =>
-          prev.some((t) => t.path === trimmed) ? prev : [...prev, previewTab]
-        );
+        addTab(previewTab);
         queueReveal(null);
         setActiveTabId(previewTab.id);
         return;
@@ -837,23 +808,19 @@ export default function App() {
           dirty: false,
           pinned: false,
         };
-        setTabs((prev) =>
-          prev.some((t) => t.path === trimmed) ? prev : [...prev, newTab]
-        );
+        addTab(newTab);
         queueReveal(revealTarget);
         setActiveTabId(newTab.id);
       } catch {
         // Unknown extensions may still be binary (not valid UTF-8). Open a
         // read-only preview instead of failing silently.
         const fallbackTab = previewOnlyTab(trimmed, "binary");
-        setTabs((prev) =>
-          prev.some((t) => t.path === trimmed) ? prev : [...prev, fallbackTab]
-        );
+        addTab(fallbackTab);
         queueReveal(null);
         setActiveTabId(fallbackTab.id);
       }
     },
-    [tabs, queueReveal, setTabs, setActiveTabId]
+    [tabs, queueReveal, setTabs, setActiveTabId, addTab]
   );
 
   function markSearchCriteriaChanged() {
@@ -1023,18 +990,10 @@ export default function App() {
     openEditorFind();
   }, [findRequest, openEditorFind]);
 
-  const closeTabNow = useCallback((tabId: string) => {
-    setSplitRoot((root) =>
-      updatePrimaryGroup(root, (group) => {
-        const tabs = group.tabs.filter((t) => t.id !== tabId);
-        const activeTabId =
-          group.activeTabId === tabId
-            ? (tabs[tabs.length - 1]?.id ?? null)
-            : group.activeTabId;
-        return { ...group, tabs, activeTabId };
-      })
-    );
-  }, []);
+  const closeTabNow = useCallback(
+    (tabId: string) => setTabs((prev) => prev.filter((t) => t.id !== tabId)),
+    [setTabs]
+  );
 
   const closeTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
@@ -1050,21 +1009,21 @@ export default function App() {
     [tabs, closeTabNow]
   );
 
-  const updateActiveContent = useCallback(
-    (next: string) => {
-      if (!activeTabId) return;
+  const updateContent = useCallback(
+    (id: string, next: string) => {
       setTabs((prev) =>
         prev.map((t) =>
-          t.id === activeTabId
+          t.id === id
             ? { ...t, content: next, dirty: next !== t.savedContent }
             : t
         )
       );
-      if (pendingApproval && pendingApproval.path === activeTab?.path) {
+      const path = tabs.find((t) => t.id === id)?.path;
+      if (pendingApproval && pendingApproval.path === path) {
         setPendingApproval(null);
       }
     },
-    [activeTabId, activeTab?.path, pendingApproval, setTabs]
+    [tabs, pendingApproval, setTabs]
   );
 
   const setTabViewMode = useCallback(
@@ -1075,6 +1034,10 @@ export default function App() {
     },
     [setTabs]
   );
+
+  useEffect(() => {
+    editorRef.current = paneEditors.current.get(layout.focus) ?? null;
+  }, [layout.focus]);
 
   const saveTab = useCallback(
     async (
@@ -1135,7 +1098,7 @@ export default function App() {
               };
             })
           );
-          setActiveTabId((current) => (current === tab.id ? path : current));
+          if (tab.id !== path && activeTabId === tab.id) setActiveTabId(path);
           if (path === "anchor.policy.toml") {
             // Refresh WorkspaceInfo so policyPath reflects a newly created file.
             void scriniumIpc
@@ -1210,6 +1173,7 @@ export default function App() {
       refreshFileTree,
       setTabs,
       setActiveTabId,
+      activeTabId
     ]
   );
 
@@ -1301,8 +1265,7 @@ export default function App() {
     setWorkspaceInfo(info);
     // Everything below is scoped to the previous workspace: tabs, dirty
     // buffers, approvals, diagnostics, and logs must not leak across roots.
-    setTabs([]);
-    setActiveTabId(null);
+    setLayout(tree.emptyLayout<OpenTab>());
     setPendingApproval(null);
     setApprovalReviewOpen(false);
     setDiagnostics([]);
@@ -1740,7 +1703,9 @@ export default function App() {
         const remainingTabs = tabs.filter(
           (t) => !isPathAffected(t.path, targetPath, type)
         );
-        setTabs(remainingTabs);
+        setTabs((prev) =>
+          prev.filter((t) => remainingTabs.some((r) => r.id === t.id))
+        );
         if (wasActiveRemoved) {
           setActiveTabId(remainingTabs[remainingTabs.length - 1]?.id ?? null);
         }
@@ -1839,14 +1804,14 @@ export default function App() {
         }
         if (cancelled) return;
         if (restored.length > 0) {
-          setTabs((prev) => (prev.length > 0 ? prev : restored));
+          restored.forEach(addTab);
           const wantedActive = session.activeTab
             ? normalizeRelPath(session.activeTab)
             : null;
           const restoredActive =
             restored.find((tab) => tab.path === wantedActive) ??
             restored[restored.length - 1];
-          setActiveTabId((prev) => prev ?? restoredActive.id);
+          setActiveTabId(restoredActive.id);
         }
       } catch {
         // Keep a graceful state if the host cannot describe the workspace.
@@ -3098,7 +3063,7 @@ export default function App() {
                 theme={monacoThemeName(theme.id)}
                 language={activeTab.language}
                 value={activeTab.content}
-                onChange={(val) => updateActiveContent(val ?? "")}
+                onChange={(val) => updateContent(activeTab.id, val ?? "")}
                 onMount={(editor) => {
                   editorRef.current = editor;
                   editor.onDidChangeCursorPosition((e) => {
