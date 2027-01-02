@@ -1094,6 +1094,356 @@ export default function App() {
     refreshFileTree,
   ]);
 
+  /** Render the split layout recursively. */
+  function renderSplitLayout(node: SplitNode, depth: number): React.ReactNode {
+    // depth is used for unique keys in recursive rendering
+    void depth;
+    if (node.type === "leaf") {
+      return renderLeafGroup(node.group, depth);
+    }
+    const isHorizontal = node.direction === "horizontal";
+    return (
+      <div
+        key={`branch-${depth}`}
+        style={
+          isHorizontal ? styles.splitHorizontal : styles.splitVertical
+        }
+      >
+        <div
+          style={{ flex: node.ratio, minWidth: 0, minHeight: 0 }}
+        >
+          {renderSplitLayout(node.primary, depth + 1)}
+        </div>
+        <SplitHandle
+          direction={node.direction}
+          onDrag={(delta) => {
+            const newRatio = Math.max(0.1, Math.min(0.9, node.ratio + delta));
+            setSplitRoot((root) =>
+              updateSplitRatio(root, node, newRatio)
+            );
+          }}
+        />
+        <div
+          style={{ flex: 1 - node.ratio, minWidth: 0, minHeight: 0 }}
+        >
+          {renderSplitLayout(node.secondary, depth + 1)}
+        </div>
+      </div>
+    );
+  }
+
+  function renderLeafGroup(group: TabGroup, depth: number): React.ReactNode {
+  // depth is used for unique keys in recursive rendering
+  void depth;
+    const isFocused = focusedLeafId === group.id;
+    return (
+      <div
+        key={`group-${group.id}`}
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          height: "100%",
+          background: isFocused ? "var(--ide-bg)" : "transparent",
+          outline: isFocused ? "1px solid var(--ide-accent)" : "none",
+        }}
+        onMouseDown={() => setFocusedLeafId(group.id)}
+      >
+        {/* Tab Strip */}
+        <div style={styles.tabStrip}>
+          <span style={styles.brandMark} title={`${theme.name} theme`}>
+            SCRINIUM
+          </span>
+          {group.tabs.map((tab) => {
+            const active = tab.id === group.activeTabId;
+            return (
+              <div
+                key={tab.id}
+                className="scrinium-tab"
+                style={{
+                  ...styles.tab,
+                  background: active ? "var(--ide-bg)" : "transparent",
+                  color: active ? "var(--ide-text)" : "var(--ide-muted)",
+                  borderTopColor: active
+                    ? "var(--ide-accent)"
+                    : "transparent",
+                  opacity: tab.pinned ? 1 : 0.95,
+                }}
+                onClick={() => {
+                  setGroupActiveTab(group.id, tab.id);
+                  setFocusedLeafId(group.id);
+                }}
+              >
+                <span title={tab.path}>
+                  {tab.path.split("/").pop()}
+                  {tab.dirty ? " \u2022" : ""}
+                  {tab.pinned ? " \u2605" : ""}
+                </span>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(tab.id, e);
+                  }}
+                  style={styles.tabClose}
+                  title="Close"
+                >
+                  \u00d7
+                </button>
+              </div>
+            );
+          })}
+          <div style={{ flex: 1 }} />
+          <span
+            style={{
+              ...styles.topBadge,
+              background: layerBadge.bg,
+              color: layerBadge.fg,
+              borderColor: layerBadge.border,
+            }}
+          >
+            {layerBadge.label}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              setFocusedLeafId(group.id);
+              beginNewFile();
+            }}
+            style={styles.newTabBtn}
+            title="New File (Ctrl+N)"
+          >
+            +
+          </button>
+        </div>
+
+        {/* Editor Mount */}
+        <div className="scrinium-editor-mount" style={styles.editorMount}>
+          {group.activeTabId ? (() => {
+            const tab = group.tabs.find((t) => t.id === group.activeTabId)!;
+            if (tab.kind !== "text") {
+              return (
+                <FilePreview
+                  key={`${tab.path}:preview`}
+                  path={tab.path}
+                  kind={tab.kind}
+                  mime={tab.mime}
+                />
+              );
+            }
+            if (tab.viewMode === "preview") {
+              return (
+                <FilePreview
+                  key={`${tab.path}:svg`}
+                  path={tab.path}
+                  kind={tab.kind}
+                  mime={tab.mime}
+                  svgContent={tab.content}
+                  onEditSource={() => setTabViewMode(tab.id, "source")}
+                />
+              );
+            }
+            return (
+              <Editor
+                height="100%"
+                path={tab.path}
+                beforeMount={handleEditorBeforeMount}
+                theme={monacoThemeName(theme.id)}
+                language={tab.language}
+                value={tab.content}
+                onChange={(val) => {
+                  // Update the specific tab in this group
+                  const idx = group.tabs.findIndex((t) => t.id === tab.id);
+                  if (idx >= 0) {
+                    const updated = {
+                      ...group.tabs[idx],
+                      content: val ?? "",
+                      dirty: (val ?? "") !== group.tabs[idx].savedContent,
+                    };
+                    replaceGroupTabs(group.id, [
+                      ...group.tabs.slice(0, idx),
+                      updated,
+                      ...group.tabs.slice(idx + 1),
+                    ]);
+                  }
+                  if (pendingApproval && pendingApproval.path === tab.path) {
+                    setPendingApproval(null);
+                  }
+                }}
+                onMount={(editor) => {
+                  if (isFocused) {
+                    editorRef.current = editor;
+                  }
+                  editor.onDidChangeCursorPosition((e) => {
+                    if (isFocused) {
+                      setCursorPos({
+                        line: e.position.lineNumber,
+                        column: e.position.column,
+                      });
+                    }
+                  });
+                  editor.onDidChangeCursorSelection((e) => {
+                    if (isFocused) {
+                      const sel = e.selection;
+                      setSelectionRange({
+                        startLine: sel.startLineNumber,
+                        startCol: sel.startColumn,
+                        endLine: sel.endLineNumber,
+                        endCol: sel.endColumn,
+                      });
+                    }
+                  });
+                  editor.onDidChangeModel(() => {
+                    if (isFocused) {
+                      const pos = editor.getPosition();
+                      if (pos) {
+                        setCursorPos({ line: pos.lineNumber, column: pos.column });
+                      }
+                      setSelectionRange(null);
+                      applyPendingReveal(editor);
+                    }
+                    applyPendingReveal(editor);
+                  });
+                  applyPendingReveal(editor);
+                }}
+                options={{
+                  fontSize: 13,
+                  lineHeight: 21,
+                  minimap: { enabled: true },
+                  scrollBeyondLastLine: false,
+                  automaticLayout: true,
+                  padding: { top: 10 },
+                  fontFamily:
+                    "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+                  fontLigatures: true,
+                  wordWrap: "on",
+                  renderWhitespace: "boundary",
+                }}
+              />
+            );
+          })() : (
+            <div style={styles.emptyState}>
+              <span style={{ fontSize: 24, color: "var(--ide-border-strong)" }}>📄</span>
+              <p style={{ color: "var(--ide-muted)", marginTop: 8 }}>
+                {workspaceInfo
+                  ? `${workspaceInfo.name} \u2014 open a file from the Explorer or press Ctrl+P`
+                  : "Loading workspace..."}
+              </p>
+            </div>
+          )}
+        </div>
+
+        {/* Scoped approval card pinned under the editor */}
+        {pendingApproval && (() => {
+          const tab = group.tabs.find((t) => t.id === group.activeTabId);
+          if (!tab || tab.path !== pendingApproval.path) return null;
+          return (
+            <div style={styles.approvalBanner}>
+              <p style={styles.approvalBannerText}>
+                <b style={{ color: "var(--ide-warn)" }}>
+                  {pendingApproval.ruleIds.length > 0
+                    ? pendingApproval.ruleIds.join(", ")
+                    : "APPROVAL"}
+                </b>{" "}
+                \u2014 {pendingApproval.path} requires scoped approval.
+                {pendingApproval.reason ? ` ${pendingApproval.reason}` : ""}
+              </p>
+              <button
+                type="button"
+                className="scrinium-approval-banner-review"
+                onClick={() => setApprovalReviewOpen(true)}
+                style={styles.btnGhostSmall}
+              >
+                Review\u2026
+              </button>
+              <button
+                type="button"
+                className="scrinium-approval-inline-approve"
+                onClick={() => void approvePending()}
+                style={styles.btnApproveInline}
+              >
+                Approve &amp; Write
+              </button>
+              <button
+                type="button"
+                className="scrinium-approval-inline-dismiss"
+                onClick={() => {
+                  setPendingApproval(null);
+                  setApprovalReviewOpen(false);
+                }}
+                style={styles.btnGhostSmall}
+              >
+                Dismiss
+              </button>
+            </div>
+          );
+        })()}
+      </div>
+    );
+  }
+
+  // Suppress unused warnings (used in PR 8)
+  void { renderSplitLayout };
+
+  function updateSplitRatio(
+    root: SplitNode,
+    targetBranch: SplitNode,
+    newRatio: number
+  ): SplitNode {
+    if (root.type === "leaf") return root;
+    if (root === targetBranch) {
+      return { ...root, ratio: newRatio };
+    }
+    return {
+      ...root,
+      primary: updateSplitRatio(root.primary, targetBranch, newRatio),
+      secondary: updateSplitRatio(root.secondary, targetBranch, newRatio),
+    };
+  }
+
+  function SplitHandle({ direction, onDrag }: { direction: "horizontal" | "vertical"; onDrag: (delta: number) => void }) {
+    const [isDragging, setIsDragging] = useState(false);
+    const startRef = useRef<{ x: number; y: number } | null>(null);
+
+    const onMouseDown = (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setIsDragging(true);
+      startRef.current = { x: e.clientX, y: e.clientY };
+    };
+
+    useEffect(() => {
+      if (!isDragging) return;
+      const onMove = (e: MouseEvent) => {
+        if (!startRef.current) return;
+        const delta = direction === "horizontal"
+          ? (e.clientX - startRef.current.x) / 800 // rough viewport width
+          : (e.clientY - startRef.current.y) / 600; // rough viewport height
+        onDrag(delta);
+      };
+      const onUp = () => {
+        setIsDragging(false);
+        startRef.current = null;
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+      return () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+    }, [isDragging, direction, onDrag]);
+
+    return (
+      <div
+        style={
+          direction === "horizontal"
+            ? styles.splitHandleHorizontal
+            : styles.splitHandleVertical
+        }
+        onMouseDown={onMouseDown}
+      />
+    );
+  }
+
   useEffect(() => {
     if (activityTab === "search" && !sidebarCollapsed) {
       searchInputRef.current?.focus();
@@ -4610,6 +4960,30 @@ const styles: Record<string, React.CSSProperties> = {
   editorMount: {
     flex: 1,
     minHeight: 0,
+  },
+  splitHorizontal: {
+    display: "flex",
+    flexDirection: "row",
+    height: "100%",
+    minHeight: 0,
+  },
+  splitVertical: {
+    display: "flex",
+    flexDirection: "column",
+    height: "100%",
+    minHeight: 0,
+  },
+  splitHandleHorizontal: {
+    width: 4,
+    cursor: "ew-resize",
+    background: "var(--ide-border)",
+    transition: "background 0.1s",
+  },
+  splitHandleVertical: {
+    height: 4,
+    cursor: "ns-resize",
+    background: "var(--ide-border)",
+    transition: "background 0.1s",
   },
   emptyState: {
     height: "100%",
