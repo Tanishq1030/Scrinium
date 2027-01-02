@@ -569,6 +569,16 @@ try {
       (await treeNodeExpanded("l5")) === "true",
     afterL5.slice(-200)
   );
+  // Test that the lazily loaded leaf.txt (direct child of l5) can be opened
+  await clickTreeNode("leaf.txt");
+  await waitActiveEditorPath("lazy/l0/l1/l2/l3/l4/l5/leaf.txt");
+  check(
+    "a lazily listed deep file opens in the editor",
+    (await activeEditorValue()) === "needle at depth seven\n"
+  );
+  await closeAllCleanTabs();
+
+  // Continue with deeper lazy expansion: l6 -> l7 -> goal.txt
   await clickTreeNode("l6");
   await waitTreeNode("l7");
   await clickTreeNode("l7");
@@ -577,12 +587,6 @@ try {
     "lazy expansion continues past depth 6 through nested folders (l6 → l7 → goal.txt)",
     (await treeNodeExpanded("l7")) === "true" &&
       (await treeText()).includes("goal.txt")
-  );
-  await clickTreeNode("leaf.txt");
-  await waitActiveEditorPath("lazy/l0/l1/l2/l3/l4/l5/leaf.txt");
-  check(
-    "a lazily listed deep file opens in the editor",
-    (await activeEditorValue()) === "needle at depth seven\n"
   );
   await closeAllCleanTabs();
 
