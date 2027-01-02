@@ -346,11 +346,18 @@ try {
         return label === ${JSON.stringify(name)};
       });
       if (!btn) return false;
+      // Try clicking the button first (for folders)
       btn.click();
+      // Also try clicking the text label (for files)
+      const label = btn.querySelectorAll("span")[2];
+      if (label) label.click();
+      // Also try clicking the whole treeitem
+      const treeItem = btn.closest('[role="treeitem"]');
+      if (treeItem) treeItem.click();
       return true;
     })()`);
     if (!clicked) throw new Error(`Yggdrasil node not found: ${name}`);
-    await sleep(100);
+    await sleep(300);
   }
 
   async function waitTreeNode(name) {
