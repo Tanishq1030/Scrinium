@@ -574,8 +574,14 @@ try {
   );
   // Test that the lazily loaded leaf.txt (direct child of l5) can be opened
   await clickTreeNode("leaf.txt");
-  await sleep(300); // Allow time for file to open via IPC
-  await waitActiveEditorPath("lazy/l0/l1/l2/l3/l4/l5/leaf.txt");
+  await sleep(800); // Allow time for file to open via IPC (slow on CI)
+  // Use longer timeout for file open via IPC
+  await waitFor(`active editor lazy/l0/l1/l2/l3/l4/l5/leaf.txt`, async () => {
+    const uri = await activeEditorPath();
+    const normalizedUri = uri.replace(/^file:\/\//, "").replace(/\\/g, "/");
+    const normalizedRelPath = "lazy/l0/l1/l2/l3/l4/l5/leaf.txt".replace(/\\/g, "/");
+    return normalizedUri.endsWith(`/${normalizedRelPath}`) || normalizedUri === normalizedRelPath;
+  }, 30000);
   check(
     "a lazily listed deep file opens in the editor",
     (await activeEditorValue()) === "needle at depth seven\n"
