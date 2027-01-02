@@ -1412,8 +1412,8 @@ export default function App() {
     setWorkspaceInfo(info);
     // Everything below is scoped to the previous workspace: tabs, dirty
     // buffers, approvals, diagnostics, and logs must not leak across roots.
-    setTabs([]);
-    setActiveTabId(null);
+    setSplitRoot(createLeaf(createEmptyGroup()));
+    setFocusedLeafId(null);
     setPendingApproval(null);
     setApprovalReviewOpen(false);
     setDiagnostics([]);
@@ -1482,7 +1482,7 @@ export default function App() {
 
   async function requestWorkspaceSwitch(path: string) {
     if (workspacePromptBusy) return;
-    if (tabs.some((t) => t.dirty)) {
+    if (allTabs.some((t) => t.dirty)) {
       setWorkspacePromptError(null);
       setUnsavedBusy(null);
       setUnsavedConfirm({ kind: "switchWorkspace", root: path });
@@ -1950,14 +1950,16 @@ export default function App() {
         }
         if (cancelled) return;
         if (restored.length > 0) {
-          setTabs((prev) => (prev.length > 0 ? prev : restored));
+          const initialGroup = createEmptyGroup();
+          const groupWithTabs = { ...initialGroup, tabs: restored };
           const wantedActive = session.activeTab
             ? normalizeRelPath(session.activeTab)
             : null;
           const restoredActive =
             restored.find((tab) => tab.path === wantedActive) ??
             restored[restored.length - 1];
-          setActiveTabId((prev) => prev ?? restoredActive.id);
+          setSplitRoot(createLeaf({ ...groupWithTabs, activeTabId: restoredActive.id }));
+          setFocusedLeafId(groupWithTabs.id);
         }
       } catch {
         // Keep a graceful state if the host cannot describe the workspace.
@@ -1981,13 +1983,13 @@ export default function App() {
     const timer = window.setTimeout(() => {
       void scriniumIpc
         .saveSessionState({
-          openTabs: tabs.map((tab) => tab.path),
+          openTabs: allTabs.map((tab) => tab.path),
           activeTab: activeTab?.path ?? null,
         })
         .catch(() => {});
     }, 200);
     return () => window.clearTimeout(timer);
-  }, [sessionRestored, workspaceInfo?.root, tabs, activeTab?.path]);
+  }, [sessionRestored, workspaceInfo?.root, allTabs, activeTab?.path]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
