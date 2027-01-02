@@ -571,6 +571,7 @@ try {
   );
   // Test that the lazily loaded leaf.txt (direct child of l5) can be opened
   await clickTreeNode("leaf.txt");
+  await sleep(300); // Allow time for file to open via IPC
   await waitActiveEditorPath("lazy/l0/l1/l2/l3/l4/l5/leaf.txt");
   check(
     "a lazily listed deep file opens in the editor",
