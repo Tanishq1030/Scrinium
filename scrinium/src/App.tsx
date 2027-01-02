@@ -1113,8 +1113,6 @@ export default function App() {
 
   const closeTabNow = useCallback(
     (tabId: string) => {
-      removeTabFromGroup(tabId);
-      // Also update the legacy tabs array for UI rendering
       setTabs((prev) => {
         const next = prev.filter((t) => t.id !== tabId);
         if (activeTabId === tabId) {
@@ -1130,7 +1128,7 @@ export default function App() {
   const closeTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
       if (e) e.stopPropagation();
-      const target = allTabs.find((t) => t.id === tabId);
+      const target = tabs.find((t) => t.id === tabId);
       if (target?.dirty) {
         setUnsavedBusy(null);
         setUnsavedConfirm({ kind: "closeTab", tabId });
@@ -1138,45 +1136,33 @@ export default function App() {
       }
       closeTabNow(tabId);
     },
-    [allTabs, closeTabNow]
+    [tabs, closeTabNow]
   );
 
   const updateActiveContent = useCallback(
     (next: string) => {
-      if (!activeTab) return;
-      // Find which group contains the active tab and update it there
-      for (const group of allLeafGroups) {
-        const idx = group.tabs.findIndex((t) => t.id === activeTab.id);
-        if (idx >= 0) {
-          addTabToGroup(
-            { ...group.tabs[idx], content: next, dirty: next !== group.tabs[idx].savedContent },
-            group
-          );
-          break;
-        }
-      }
-      if (pendingApproval && pendingApproval.path === activeTab.path) {
+      if (!activeTabId) return;
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.id === activeTabId
+            ? { ...t, content: next, dirty: next !== t.savedContent }
+            : t
+        )
+      );
+      if (pendingApproval && pendingApproval.path === activeTab?.path) {
         setPendingApproval(null);
       }
     },
-    // addTabToGroup is a stable module-level function
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [activeTab, allLeafGroups, pendingApproval]
+    [activeTabId, activeTab?.path, pendingApproval]
   );
 
   const setTabViewMode = useCallback(
     (tabId: string, viewMode: OpenTab["viewMode"]) => {
-      for (const group of allLeafGroups) {
-        const idx = group.tabs.findIndex((t) => t.id === tabId);
-        if (idx >= 0) {
-          addTabToGroup({ ...group.tabs[idx], viewMode }, group);
-          break;
-        }
-      }
+      setTabs((prev) =>
+        prev.map((t) => (t.id === tabId ? { ...t, viewMode } : t))
+      );
     },
-    // addTabToGroup is a stable module-level function
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allLeafGroups]
+    []
   );
 
   const saveTab = useCallback(
@@ -1218,30 +1204,27 @@ export default function App() {
         if (verdict.allowed) {
           setPendingApproval(null);
           removeDiagnostic(path);
-          const info = getFileType(path);
-          const language = info.kind === "text" ? info.language : "plaintext";
-          const updatedTab: OpenTab = {
-            ...tab,
-            id: path,
-            path,
-            kind: "text" as const,
-            language,
-            fileLabel:
-              info.kind === "text" ? fileTypeLabel(path) : "plaintext",
-            mime: "text/plain",
-            viewMode: info.isSvg ? tab.viewMode : "source",
-            savedContent: tab.content,
-            dirty: tab.content !== tab.content,
-          };
-          // Update the tab in its group
-          for (const group of allLeafGroups) {
-            const idx = group.tabs.findIndex((t) => t.id === tab.id);
-            if (idx >= 0) {
-              addTabToGroup(updatedTab, group);
-              setGroupActiveTab(group.id, path);
-              break;
-            }
-          }
+          setTabs((prev) =>
+            prev.map((t) => {
+              if (t.id !== tab.id) return t;
+              const info = getFileType(path);
+              const language = info.kind === "text" ? info.language : "plaintext";
+              return {
+                ...t,
+                id: path,
+                path,
+                kind: "text" as const,
+                language,
+                fileLabel:
+                  info.kind === "text" ? fileTypeLabel(path) : "plaintext",
+                mime: "text/plain",
+                viewMode: info.isSvg ? t.viewMode : "source",
+                savedContent: tab.content,
+                dirty: t.content !== tab.content,
+              };
+            })
+          );
+          setActiveTabId((current) => (current === tab.id ? path : current));
           if (path === "anchor.policy.toml") {
             // Refresh WorkspaceInfo so policyPath reflects a newly created file.
             void scriniumIpc
@@ -1308,8 +1291,6 @@ export default function App() {
         return null;
       }
     },
-    // addTabToGroup, setGroupActiveTab, allLeafGroups are stable module-level functions/state
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       pendingApproval,
       removeDiagnostic,
@@ -1330,21 +1311,12 @@ export default function App() {
   const approvePending = useCallback(async () => {
     if (!pendingApproval) return;
     const path = normalizeRelPath(pendingApproval.path);
-    const tab = allTabs.find((t) => t.path === path && t.kind === "text");
+    const tab = tabs.find((t) => t.path === path && t.kind === "text");
     if (!tab) return;
     setApprovalReviewOpen(false);
-    // Focus the group containing this tab
-    const group = findGroupForPath(path);
-    if (group) {
-      setFocusedLeafId(group.id);
-      setGroupActiveTab(group.id, tab.id);
-    }
+    setActiveTabId(tab.id);
     await saveTab(tab, path, { approveOverride: true });
-  },
-  // findGroupForPath, setFocusedLeafId, setGroupActiveTab are stable module-level functions
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  [pendingApproval, allTabs, saveTab]
-);
+  }, [pendingApproval, tabs, saveTab]);
 
   const openPolicyFile = useCallback(() => {
     if (workspaceInfo?.policyPath) {
