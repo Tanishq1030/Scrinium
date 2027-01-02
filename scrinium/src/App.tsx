@@ -101,7 +101,24 @@ function createBranch(
 }
 
 // Suppress unused function warnings (used in later PRs)
-void { createEmptyGroup, createLeaf, createBranch };
+void { createBranch };
+
+/** Update the primary (first) leaf. Splitting is not enabled yet. */
+function updatePrimaryGroup(
+  node: SplitNode,
+  update: (group: TabGroup) => TabGroup
+): SplitNode {
+  if (node.type === "leaf") {
+    const group = update(node.group);
+    return group === node.group ? node : { ...node, group };
+  }
+  const primary = updatePrimaryGroup(node.primary, update);
+  return primary === node.primary ? node : { ...node, primary };
+}
+
+function primaryGroup(node: SplitNode): TabGroup {
+  return node.type === "leaf" ? node.group : primaryGroup(node.primary);
+}
 
 interface PendingApproval {
   path: string;
@@ -489,14 +506,34 @@ export default function App() {
 
   // File & tab state
   const [fileTree, setFileTree] = useState<WorkspaceNode[]>([]);
-  const [tabs, setTabs] = useState<OpenTab[]>([]);
-  const [activeTabId, setActiveTabId] = useState<string | null>(null);
+  // The split tree is the only place tab state lives.
   const [splitRoot, setSplitRoot] = useState<SplitNode>(() =>
     createLeaf(createEmptyGroup())
   );
-  const [focusedLeafId, setFocusedLeafId] = useState<string | null>(null);
-  // Suppress unused setter warnings (used in later PRs)
-  void { setSplitRoot, setFocusedLeafId };
+  const { tabs, activeTabId } = primaryGroup(splitRoot);
+  const setTabs = useCallback((action: React.SetStateAction<OpenTab[]>) => {
+    setSplitRoot((root) =>
+      updatePrimaryGroup(root, (group) => {
+        const next =
+          typeof action === "function" ? action(group.tabs) : action;
+        return next === group.tabs ? group : { ...group, tabs: next };
+      })
+    );
+  }, []);
+  const setActiveTabId = useCallback(
+    (action: React.SetStateAction<string | null>) => {
+      setSplitRoot((root) =>
+        updatePrimaryGroup(root, (group) => {
+          const next =
+            typeof action === "function" ? action(group.activeTabId) : action;
+          return next === group.activeTabId
+            ? group
+            : { ...group, activeTabId: next };
+        })
+      );
+    },
+    []
+  );
   const [contextMenu, setContextMenu] = useState<{
     x: number;
     y: number;
@@ -560,37 +597,6 @@ export default function App() {
   );
   const isDirty = activeTab ? activeTab.dirty : false;
 
-  /** Collect all leaf groups from the split tree (for future PRs). */
-  const allLeafGroups = useMemo(() => {
-    const groups: TabGroup[] = [];
-    function walk(node: SplitNode) {
-      if (node.type === "leaf") {
-        groups.push(node.group);
-      } else {
-        walk(node.primary);
-        walk(node.secondary);
-      }
-    }
-    walk(splitRoot);
-    return groups;
-  }, [splitRoot]);
-
-  /** All tabs across all groups (for future PRs). */
-  const allTabs = useMemo(
-    () => allLeafGroups.flatMap((g) => g.tabs),
-    [allLeafGroups]
-  );
-
-  /** The currently focused group (leaf containing focusedLeafId) or the first group (for future PRs). */
-  const focusedGroup = useMemo(() => {
-    if (focusedLeafId) {
-      return allLeafGroups.find((g) => g.id === focusedLeafId) ?? allLeafGroups[0] ?? null;
-    }
-    return allLeafGroups[0] ?? null;
-  }, [allLeafGroups, focusedLeafId]);
-
-  // Suppress unused derived state warnings (used in later PRs)
-  void { allTabs, focusedGroup };
   const fileSearchMatchCount = useMemo(
     () =>
       fileSearchResponse?.results.reduce(
@@ -769,101 +775,6 @@ export default function App() {
     setFileTree((prev) => attachFolderChildren(prev, normalized, children));
   }, []);
 
-  /** Find the leaf group containing a tab with the given path, or the focused group. */
-  function findGroupForPath(path: string): TabGroup | null {
-    for (const group of allLeafGroups) {
-      if (group.tabs.some((t) => t.path === path)) return group;
-    }
-    return focusedGroup;
-  }
-
-  /** Add a tab to a specific group, or the focused group if none specified. */
-  function addTabToGroup(tab: OpenTab, targetGroup?: TabGroup) {
-    const group = targetGroup ?? focusedGroup;
-    if (!group) return;
-    setSplitRoot((root) =>
-      updateGroupTabs(root, group.id, (tabs) =>
-        tabs.some((t) => t.path === tab.path) ? tabs : [...tabs, tab]
-      )
-    );
-  }
-
-  /** Set the active tab in a specific group. */
-  function setGroupActiveTab(groupId: string, tabId: string | null) {
-    setSplitRoot((root) =>
-      updateGroupActiveTab(root, groupId, tabId)
-    );
-  }
-
-  /** Update tabs in a group by group ID. */
-  function updateGroupTabs(
-    node: SplitNode,
-    groupId: string,
-    fn: (tabs: OpenTab[]) => OpenTab[]
-  ): SplitNode {
-    if (node.type === "leaf") {
-      if (node.group.id === groupId) {
-        return { ...node, group: { ...node.group, tabs: fn(node.group.tabs) } };
-      }
-      return node;
-    }
-    return {
-      ...node,
-      primary: updateGroupTabs(node.primary, groupId, fn),
-      secondary: updateGroupTabs(node.secondary, groupId, fn),
-    };
-  }
-
-  /** Update activeTabId in a group by group ID. */
-  function updateGroupActiveTab(
-    node: SplitNode,
-    groupId: string,
-    activeTabId: string | null
-  ): SplitNode {
-    if (node.type === "leaf") {
-      if (node.group.id === groupId) {
-        return { ...node, group: { ...node.group, activeTabId } };
-      }
-      return node;
-    }
-    return {
-      ...node,
-      primary: updateGroupActiveTab(node.primary, groupId, activeTabId),
-      secondary: updateGroupActiveTab(node.secondary, groupId, activeTabId),
-    };
-  }
-
-  /** Replace all tabs in a group. */
-  function replaceGroupTabs(groupId: string, newTabs: OpenTab[]) {
-    setSplitRoot((root) =>
-      updateGroupTabs(root, groupId, () => newTabs)
-    );
-  }
-
-  /** Remove a tab from its group. Empty groups are kept. */
-  function removeTabFromGroup(tabId: string) {
-    setSplitRoot((root) => removeTabFromGroupRecursive(root, tabId));
-  }
-
-  function removeTabFromGroupRecursive(node: SplitNode, tabId: string): SplitNode {
-    if (node.type === "leaf") {
-      const newTabs = node.group.tabs.filter((t) => t.id !== tabId);
-      let newActive = node.group.activeTabId;
-      if (node.group.activeTabId === tabId) {
-        newActive = newTabs.length > 0 ? newTabs[newTabs.length - 1].id : null;
-      }
-      return { ...node, group: { ...node.group, tabs: newTabs, activeTabId: newActive } };
-    }
-    return {
-      ...node,
-      primary: removeTabFromGroupRecursive(node.primary, tabId),
-      secondary: removeTabFromGroupRecursive(node.secondary, tabId),
-    };
-  }
-
-  // Suppress unused warnings (used in PR 4+)
-  void { findGroupForPath, addTabToGroup, setGroupActiveTab, replaceGroupTabs, removeTabFromGroup };
-
   const openFile = useCallback(
     async (relPath: string, reveal?: { line: number; column: number }) => {
       const trimmed = normalizeRelPath(relPath);
@@ -942,7 +853,7 @@ export default function App() {
         setActiveTabId(fallbackTab.id);
       }
     },
-    [tabs, queueReveal]
+    [tabs, queueReveal, setTabs, setActiveTabId]
   );
 
   function markSearchCriteriaChanged() {
@@ -1087,6 +998,7 @@ export default function App() {
     removeDiagnostic,
     pushAuditLog,
     refreshFileTree,
+    setTabs,
   ]);
 
   useEffect(() => {
@@ -1111,19 +1023,18 @@ export default function App() {
     openEditorFind();
   }, [findRequest, openEditorFind]);
 
-  const closeTabNow = useCallback(
-    (tabId: string) => {
-      setTabs((prev) => {
-        const next = prev.filter((t) => t.id !== tabId);
-        if (activeTabId === tabId) {
-          const fallback = next[next.length - 1]?.id ?? null;
-          setActiveTabId(fallback);
-        }
-        return next;
-      });
-    },
-    [activeTabId]
-  );
+  const closeTabNow = useCallback((tabId: string) => {
+    setSplitRoot((root) =>
+      updatePrimaryGroup(root, (group) => {
+        const tabs = group.tabs.filter((t) => t.id !== tabId);
+        const activeTabId =
+          group.activeTabId === tabId
+            ? (tabs[tabs.length - 1]?.id ?? null)
+            : group.activeTabId;
+        return { ...group, tabs, activeTabId };
+      })
+    );
+  }, []);
 
   const closeTab = useCallback(
     (tabId: string, e?: React.MouseEvent) => {
@@ -1153,7 +1064,7 @@ export default function App() {
         setPendingApproval(null);
       }
     },
-    [activeTabId, activeTab?.path, pendingApproval]
+    [activeTabId, activeTab?.path, pendingApproval, setTabs]
   );
 
   const setTabViewMode = useCallback(
@@ -1162,7 +1073,7 @@ export default function App() {
         prev.map((t) => (t.id === tabId ? { ...t, viewMode } : t))
       );
     },
-    []
+    [setTabs]
   );
 
   const saveTab = useCallback(
@@ -1297,6 +1208,8 @@ export default function App() {
       addDiagnostic,
       pushAuditLog,
       refreshFileTree,
+      setTabs,
+      setActiveTabId,
     ]
   );
 
@@ -1316,7 +1229,7 @@ export default function App() {
     setApprovalReviewOpen(false);
     setActiveTabId(tab.id);
     await saveTab(tab, path, { approveOverride: true });
-  }, [pendingApproval, tabs, saveTab]);
+  }, [pendingApproval, tabs, saveTab, setActiveTabId]);
 
   const openPolicyFile = useCallback(() => {
     if (workspaceInfo?.policyPath) {
@@ -1440,7 +1353,7 @@ export default function App() {
       setFileTree([]);
     }
     return info;
-  }, []);
+  }, [setTabs, setActiveTabId]);
 
   async function performWorkspaceSwitch(path: string) {
     setWorkspacePromptError(null);
@@ -1950,7 +1863,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [setTabs, setActiveTabId]);
 
   // Persist open tabs (workspace-relative paths) after edits settle. This runs
   // only after the initial restore so a blank startup cannot erase a session.
@@ -3792,7 +3705,8 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setContextMenu(null);
-                  closeTab(contextMenu.path);
+                  const tab = tabs.find((t) => t.path === contextMenu.path);
+                  if (tab) closeTab(tab.id);
                 }}
                 className="scrinium-context-item"
                 style={styles.contextMenuItem}
