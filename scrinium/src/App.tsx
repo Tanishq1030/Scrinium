@@ -1114,8 +1114,17 @@ export default function App() {
   const closeTabNow = useCallback(
     (tabId: string) => {
       removeTabFromGroup(tabId);
+      // Also update the legacy tabs array for UI rendering
+      setTabs((prev) => {
+        const next = prev.filter((t) => t.id !== tabId);
+        if (activeTabId === tabId) {
+          const fallback = next[next.length - 1]?.id ?? null;
+          setActiveTabId(fallback);
+        }
+        return next;
+      });
     },
-    []
+    [activeTabId]
   );
 
   const closeTab = useCallback(
