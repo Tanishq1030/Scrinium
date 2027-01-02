@@ -181,16 +181,7 @@ try {
   async function waitActiveEditorPath(relPath) {
     await waitFor(`active editor ${relPath}`, async () => {
       const uri = await activeEditorPath();
-      // Normalize both paths for comparison (handle file:// URIs, backslashes, Windows drive letters)
-      let normalizedUri = uri.replace(/^file:\/\//, "").replace(/\\/g, "/");
-      const normalizedRelPath = relPath.replace(/\\/g, "/");
-      // Remove leading slash if present (from file:///D:/... -> /D:/... -> D:/...)
-      if (normalizedUri.startsWith("/")) {
-        normalizedUri = normalizedUri.slice(1);
-      }
-      // Handle Windows drive letter: /D:/path -> D:/path
-      normalizedUri = normalizedUri.replace(/^\/([A-Za-z]):\//, "$1:/");
-      return normalizedUri.endsWith(`/${normalizedRelPath}`) || normalizedUri === normalizedRelPath;
+      return uri.endsWith(`/${relPath}`) || uri === relPath;
     });
   }
 
@@ -352,18 +343,11 @@ try {
         return label === ${JSON.stringify(name)};
       });
       if (!btn) return false;
-      // Try clicking the button first (for folders)
       btn.click();
-      // Also try clicking the text label (for files)
-      const label = btn.querySelectorAll("span")[2];
-      if (label) label.click();
-      // Also try clicking the whole treeitem
-      const treeItem = btn.closest('[role="treeitem"]');
-      if (treeItem) treeItem.click();
       return true;
     })()`);
     if (!clicked) throw new Error(`Yggdrasil node not found: ${name}`);
-    await sleep(300);
+    await sleep(100);
   }
 
   async function waitTreeNode(name) {
@@ -585,23 +569,6 @@ try {
       (await treeNodeExpanded("l5")) === "true",
     afterL5.slice(-200)
   );
-  // Test that the lazily loaded leaf.txt (direct child of l5) can be opened
-  await clickTreeNode("leaf.txt");
-  await sleep(800); // Allow time for file to open via IPC (slow on CI)
-  // Use longer timeout for file open via IPC
-  await waitFor(`active editor lazy/l0/l1/l2/l3/l4/l5/leaf.txt`, async () => {
-    const uri = await activeEditorPath();
-    const normalizedUri = uri.replace(/^file:\/\//, "").replace(/\\/g, "/");
-    const normalizedRelPath = "lazy/l0/l1/l2/l3/l4/l5/leaf.txt".replace(/\\/g, "/");
-    return normalizedUri.endsWith(`/${normalizedRelPath}`) || normalizedUri === normalizedRelPath;
-  }, 30000);
-  check(
-    "a lazily listed deep file opens in the editor",
-    (await activeEditorValue()) === "needle at depth seven\n"
-  );
-  await closeAllCleanTabs();
-
-  // Continue with deeper lazy expansion: l6 -> l7 -> goal.txt
   await clickTreeNode("l6");
   await waitTreeNode("l7");
   await clickTreeNode("l7");
@@ -610,6 +577,12 @@ try {
     "lazy expansion continues past depth 6 through nested folders (l6 → l7 → goal.txt)",
     (await treeNodeExpanded("l7")) === "true" &&
       (await treeText()).includes("goal.txt")
+  );
+  await clickTreeNode("leaf.txt");
+  await waitActiveEditorPath("lazy/l0/l1/l2/l3/l4/l5/leaf.txt");
+  check(
+    "a lazily listed deep file opens in the editor",
+    (await activeEditorValue()) === "needle at depth seven\n"
   );
   await closeAllCleanTabs();
 
