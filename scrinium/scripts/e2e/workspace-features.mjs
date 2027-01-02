@@ -181,7 +181,10 @@ try {
   async function waitActiveEditorPath(relPath) {
     await waitFor(`active editor ${relPath}`, async () => {
       const uri = await activeEditorPath();
-      return uri.endsWith(`/${relPath}`) || uri === relPath;
+      // Normalize both paths for comparison (handle file:// URIs, backslashes)
+      const normalizedUri = uri.replace(/^file:\/\//, "").replace(/\\/g, "/");
+      const normalizedRelPath = relPath.replace(/\\/g, "/");
+      return normalizedUri.endsWith(`/${normalizedRelPath}`) || normalizedUri === normalizedRelPath;
     });
   }
 
