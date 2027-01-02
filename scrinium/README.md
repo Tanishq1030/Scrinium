@@ -48,6 +48,10 @@ Scrinium is a standalone, Tauri-based desktop IDE: a VS Code-style workspace exp
 | `Ctrl+Shift+O` | Switch workspace |
 | `Ctrl+B` | Toggle sidebar |
 | `Ctrl+\`` | Toggle the terminal overlay drawer |
+| `Ctrl+\` | Split editor vertically (create pane to the right) |
+| `Ctrl+K Ctrl+\` | Split editor horizontally (create pane below) |
+| `Ctrl+K Ctrl+Left/Right/Up/Down` | Focus adjacent editor pane |
+| `Ctrl+K Ctrl+W` | Close active editor pane |
 | `Escape` | Dismiss palette, menus, or modal dialogs |
 
 `Cmd` on macOS maps to the same shortcuts. Editor shortcuts are suppressed while focus is inside the terminal drawer so terminal input (including `Ctrl+C`, `Ctrl+D`, and `Escape`) reaches the shell.
@@ -107,6 +111,7 @@ npm run e2e:dirty         # Ctrl+W, Save/Discard/Cancel, workspace-switch guard,
 npm run e2e:workspace     # workspace picker, tab isolation, language mappings, SVG/media/binary/PDF previews, governance layers
 npm run e2e:terminal      # overlay terminal surface: toggles, shell picker, live PTY tabs, workspace cwd, teardown on close/switch
 npm run e2e:palette       # command palette + quick open: fuzzy matching, ranking, arrows/Enter/Escape, empty states
+npm run e2e:split         # split editor: vertical/horizontal splits, pane focus navigation, pane close
 npm run e2e:release       # production-build smoke test (DOM + IPC, bundled sidecar) on a running release binary
 ```
 

@@ -13,6 +13,7 @@ const suites = [
   "workspace-media-language.mjs",
   "terminal-surface.mjs",
   "palette-navigation.mjs",
+  "split-editor.mjs",
 ];
 
 let failed = false;

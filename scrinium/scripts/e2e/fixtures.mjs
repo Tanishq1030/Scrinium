@@ -56,6 +56,7 @@ export const WORKSPACE_FIXTURE = path.join(E2E_ROOT, "e2e-workspace");
 export const TERMINAL_FIXTURE = path.join(E2E_ROOT, "terminal-workspace");
 export const TERMINAL_ALT_FIXTURE = path.join(E2E_ROOT, "terminal-alt");
 export const PALETTE_FIXTURE = path.join(E2E_ROOT, "palette-workspace");
+export const SPLIT_FIXTURE = path.join(E2E_ROOT, "split-workspace");
 
 export const SIDECAR_RELATIVE =
   process.platform === "win32"
@@ -323,6 +324,49 @@ export function buildPaletteFixture() {
     'export const button = "PALETTE_BUTTON";\n'
   );
   write(PALETTE_FIXTURE, "docs/guide.md", "# Palette Guide\n");
+}
+
+/** Workspace with multiple source files for split editor testing. */
+export function buildSplitFixture() {
+  resetDir(SPLIT_FIXTURE);
+  write(
+    SPLIT_FIXTURE,
+    "anchor.policy.toml",
+    [
+      "# E2E split editor workspace policy",
+      "max_delete_ratio = 1.0",
+      'locked_patterns = [".env", "*.env"]',
+      "",
+      "[audit]",
+      "sidecarEnabled = false",
+      "",
+    ].join("\n")
+  );
+  write(
+    SPLIT_FIXTURE,
+    "src/main.rs",
+    'fn main() { println!("SPLIT_MAIN"); }\n'
+  );
+  write(
+    SPLIT_FIXTURE,
+    "src/lib.rs",
+    'pub fn lib_fn() -> i32 { 42 }\n'
+  );
+  write(
+    SPLIT_FIXTURE,
+    "src/app.ts",
+    'export const app = "SPLIT_APP";\n'
+  );
+  write(
+    SPLIT_FIXTURE,
+    "src/widget.tsx",
+    'export const widget = "SPLIT_WIDGET";\n'
+  );
+  write(
+    SPLIT_FIXTURE,
+    "src/utils.ts",
+    'export const util = "SPLIT_UTIL";\n'
+  );
 }
 
 export function removeFixtures() {

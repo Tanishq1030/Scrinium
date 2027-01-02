@@ -523,11 +523,13 @@ export default function App() {
     line: number;
     column: number;
   } | null>(null);
-  const pendingRevealRef = useRef<{
-    path: string;
-    line: number;
-    column: number;
-  } | null>(null);
+  const pendingRevealRef = useRef<{
+    path: string;
+    line: number;
+    column: number;
+  } | null>(null);
+  // Chord state for Ctrl+K based shortcuts
+  const chordRef = useRef<"ctrl+k" | null>(null);
   const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
   const [selectionRange, setSelectionRange] = useState<{
     startLine: number;
@@ -861,9 +863,169 @@ export default function App() {
     };
   }
 
-  // Suppress unused warnings (used in PR 4+)
-  void { findGroupForPath, addTabToGroup, setGroupActiveTab, replaceGroupTabs, removeTabFromGroup };
-
+  // Suppress unused warnings (used in PR 4+)
+  void { findGroupForPath, addTabToGroup, setGroupActiveTab, replaceGroupTabs, removeTabFromGroup };
+
+  // --------------------------------------------------------------------
+  // Split manipulation helpers (PR 9)
+  // --------------------------------------------------------------------
+
+  /** Type guard for leaf nodes. */
+  function isLeaf(node: SplitNode): node is SplitNode & { type: "leaf"; group: TabGroup } {
+    return node.type === "leaf";
+  }
+
+  /** Find the leaf node containing the given group ID, and its parent branch (if any). */
+  function findLeafNode(
+    node: SplitNode,
+    groupId: string,
+    parent: SplitNode | null = null
+  ): { leaf: SplitNode & { type: "leaf"; group: TabGroup }; parent: (SplitNode & { type: "branch" }) | null; isPrimary: boolean } | null {
+    if (isLeaf(node)) {
+      if (node.group.id === groupId) return { leaf: node, parent: parent as (SplitNode & { type: "branch" }) | null, isPrimary: false };
+      return null;
+    }
+    // node is branch here
+    const primary = findLeafNode(node.primary, groupId, node);
+    if (primary) return { leaf: primary.leaf, parent: primary.parent, isPrimary: true };
+    const secondary = findLeafNode(node.secondary, groupId, node);
+    if (secondary) return { leaf: secondary.leaf, parent: secondary.parent, isPrimary: false };
+    return null;
+  }
+
+  /** Find the sibling leaf of a given leaf within the same parent branch. */
+  function findSiblingLeaf(
+    root: SplitNode,
+    groupId: string
+  ): { leaf: SplitNode & { type: "leaf"; group: TabGroup }; parent: SplitNode & { type: "branch"; primary: SplitNode; secondary: SplitNode; direction: "horizontal" | "vertical"; ratio: number }; isPrimary: boolean } | null {
+    const found = findLeafNode(root, groupId);
+    if (!found || !found.parent) return null;
+    const { parent, isPrimary } = found;
+    const branchParent = parent as SplitNode & { type: "branch"; primary: SplitNode; secondary: SplitNode; direction: "horizontal" | "vertical"; ratio: number };
+    const sibling = (isPrimary ? branchParent.secondary : branchParent.primary) as SplitNode & { type: "leaf"; group: TabGroup };
+    return { leaf: sibling, parent: branchParent, isPrimary: !isPrimary };
+  }
+
+  /** Get the first leaf group ID in a split tree. */
+  function getFirstLeafId(node: SplitNode): string | null {
+    if (isLeaf(node)) return node.group.id;
+    // node is branch
+    return getFirstLeafId(node.primary);
+  }
+
+  /** Replace a node in the tree with a new node. */
+  function replaceNode(root: SplitNode, target: SplitNode, replacement: SplitNode): SplitNode {
+    if (root === target) return replacement;
+    if (isLeaf(root)) return root;
+    // root is branch
+    return {
+      ...root,
+      primary: replaceNode(root.primary, target, replacement),
+      secondary: replaceNode(root.secondary, target, replacement),
+    };
+  }
+
+  /** Split a leaf vertically (side by side). Creates a new empty group as the secondary. */
+  const splitLeafVertical = useCallback((groupId: string) => {
+    setSplitRoot((root) => {
+      const found = findLeafNode(root, groupId);
+      if (!found) return root;
+      const { leaf, parent, isPrimary } = found;
+      const newGroup = createEmptyGroup();
+      const newLeaf = createLeaf(newGroup);
+      const newBranch = createBranch("vertical", leaf, newLeaf, 0.5);
+      if (!parent) return newBranch;
+      return {
+        ...parent,
+        [isPrimary ? "primary" : "secondary"]: newBranch,
+      };
+    });
+    // Focus the new group
+    setTimeout(() => {
+      setSplitRoot((root) => {
+        const sibling = findSiblingLeaf(root, groupId);
+        if (!sibling) return root;
+        setFocusedLeafId(sibling.leaf.group.id);
+        return root;
+      });
+    }, 0);
+  }, []);
+
+  /** Split a leaf horizontally (stacked). Creates a new empty group as the secondary. */
+  const splitLeafHorizontal = useCallback((groupId: string) => {
+    setSplitRoot((root) => {
+      const found = findLeafNode(root, groupId);
+      if (!found) return root;
+      const { leaf, parent, isPrimary } = found;
+      const newGroup = createEmptyGroup();
+      const newLeaf = createLeaf(newGroup);
+      const newBranch = createBranch("horizontal", leaf, newLeaf, 0.5);
+      if (!parent) return newBranch;
+      return {
+        ...parent,
+        [isPrimary ? "primary" : "secondary"]: newBranch,
+      };
+    });
+    // Focus the new group
+    setTimeout(() => {
+      setSplitRoot((root) => {
+        const sibling = findSiblingLeaf(root, groupId);
+        if (!sibling) return root;
+        setFocusedLeafId(sibling.leaf.group.id);
+        return root;
+      });
+    }, 0);
+  }, []);
+
+  /** Focus the adjacent pane in the given direction. */
+  const focusAdjacentPane = useCallback((direction: "left" | "right" | "up" | "down") => {
+    setSplitRoot((root) => {
+      if (!focusedLeafId) return root;
+      const sibling = findSiblingLeaf(root, focusedLeafId);
+      if (!sibling) return root;
+      const { parent, isPrimary } = sibling;
+      const isHorizontal = parent.direction === "horizontal";
+
+      // Determine if the sibling is in the requested direction
+      const isCorrectDirection =
+        (direction === "left" && isHorizontal && !isPrimary) ||
+        (direction === "right" && isHorizontal && isPrimary) ||
+        (direction === "up" && !isHorizontal && !isPrimary) ||
+        (direction === "down" && !isHorizontal && isPrimary);
+
+      if (isCorrectDirection) {
+        setFocusedLeafId(sibling.leaf.group.id);
+      }
+      return root;
+    });
+  }, [focusedLeafId]);
+
+  /** Close the pane (leaf group) containing the focused leaf. If it's the last pane, do nothing. */
+  const closePane = useCallback(() => {
+    setSplitRoot((root) => {
+      if (!focusedLeafId) return root;
+      const found = findLeafNode(root, focusedLeafId);
+      if (!found || !found.parent) return root; // Only one pane, cannot close
+
+      const { parent, isPrimary } = found;
+      // parent is a branch node
+      const branchParent = parent as SplitNode & { type: "branch"; primary: SplitNode; secondary: SplitNode };
+      // Replace the parent branch with the sibling
+      const survivor = isPrimary ? branchParent.secondary : branchParent.primary;
+      if (branchParent === root) {
+        setFocusedLeafId(
+          survivor.type === "leaf" ? survivor.group.id : getFirstLeafId(survivor)
+        );
+        return survivor;
+      }
+      // Need to find and replace the parent in the tree
+      return replaceNode(root, branchParent, survivor);
+    });
+  }, [focusedLeafId]);
+
+  // Suppress unused warnings (used in keyboard shortcuts and command palette)
+  void { splitLeafVertical, splitLeafHorizontal, focusAdjacentPane, closePane };
+
   const openFile = useCallback(
     async (relPath: string, reveal?: { line: number; column: number }) => {
       const trimmed = normalizeRelPath(relPath);
@@ -2454,12 +2616,71 @@ export default function App() {
         openEditorFind();
         return;
       }
-      // Toggle sidebar
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
-        e.preventDefault();
-        setSidebarCollapsed((collapsed) => !collapsed);
-        return;
-      }
+      // Toggle sidebar
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setSidebarCollapsed((collapsed) => !collapsed);
+        return;
+      }
+      // Split editor shortcuts
+      // Ctrl+\ (split vertical)
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.shiftKey &&
+        !e.altKey &&
+        (e.key === "\\" || e.code === "Backslash")
+      ) {
+        e.preventDefault();
+        if (focusedLeafId) splitLeafVertical(focusedLeafId);
+        return;
+      }
+      // Ctrl+K Ctrl+\ (split horizontal) - chord: Ctrl+K then Ctrl+\
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        e.shiftKey && // In chord notation, we use Shift as part of the chord trigger
+        !e.altKey &&
+        (e.key === "\\" || e.code === "Backslash")
+      ) {
+        e.preventDefault();
+        if (focusedLeafId) splitLeafHorizontal(focusedLeafId);
+        return;
+      }
+      // Ctrl+K Ctrl+Arrow (focus adjacent pane) - chords
+      // We track the Ctrl+K chord state via a ref
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        chordRef.current = "ctrl+k";
+        return;
+      }
+      if (chordRef.current === "ctrl+k") {
+        chordRef.current = null;
+        if (!focusedLeafId) return;
+        if ((e.ctrlKey || e.metaKey) && e.key === "ArrowLeft") {
+          e.preventDefault();
+          focusAdjacentPane("left");
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === "ArrowRight") {
+          e.preventDefault();
+          focusAdjacentPane("right");
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === "ArrowUp") {
+          e.preventDefault();
+          focusAdjacentPane("up");
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.key === "ArrowDown") {
+          e.preventDefault();
+          focusAdjacentPane("down");
+          return;
+        }
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "w") {
+          e.preventDefault();
+          closePane();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         setCommandPaletteOpen(false);
         setQuickOpenOpen(false);
@@ -2468,26 +2689,31 @@ export default function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    workspacePromptOpen,
-    workspacePromptBusy,
-    openWorkspacePrompt,
-    commandPaletteOpen,
-    quickOpenOpen,
-    openWorkspaceSearch,
-    openEditorFind,
-    saveFile,
-    beginNewFile,
-    beginSaveAs,
-    pathPrompt,
-    pathPromptBusy,
-    deleteTarget,
-    deleteBusy,
-    unsavedConfirm,
-    unsavedBusy,
-    approvalReviewOpen,
-    activeTabId,
-    closeTab,
+  }, [
+    workspacePromptOpen,
+    workspacePromptBusy,
+    openWorkspacePrompt,
+    commandPaletteOpen,
+    quickOpenOpen,
+    openWorkspaceSearch,
+    openEditorFind,
+    saveFile,
+    beginNewFile,
+    beginSaveAs,
+    pathPrompt,
+    pathPromptBusy,
+    deleteTarget,
+    deleteBusy,
+    unsavedConfirm,
+    unsavedBusy,
+    approvalReviewOpen,
+    activeTabId,
+    closeTab,
+    focusedLeafId,
+    splitLeafVertical,
+    splitLeafHorizontal,
+    focusAdjacentPane,
+    closePane,
   ]);
 
   useEffect(() => {
@@ -2562,12 +2788,19 @@ export default function App() {
       hint: "Ctrl+F",
     },
     { label: "Search in Files", action: () => openWorkspaceSearch(), hint: "Ctrl+Shift+F" },
-    { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
-    {
-      label: "Toggle Terminal",
-      action: () => setTerminalOpen((open) => !open),
-      hint: "Ctrl+`",
-    },
+    { label: "Toggle Sidebar", action: () => setSidebarCollapsed((c) => !c), hint: "Ctrl+B" },
+    {
+      label: "Toggle Terminal",
+      action: () => setTerminalOpen((open) => !open),
+      hint: "Ctrl+`",
+    },
+    { label: "Split Editor Right", action: () => focusedLeafId && splitLeafVertical(focusedLeafId), hint: "Ctrl+\\" },
+    { label: "Split Editor Down", action: () => focusedLeafId && splitLeafHorizontal(focusedLeafId), hint: "Ctrl+K Ctrl+\\" },
+    { label: "Focus Left Pane", action: () => focusAdjacentPane("left"), hint: "Ctrl+K Ctrl+Left" },
+    { label: "Focus Right Pane", action: () => focusAdjacentPane("right"), hint: "Ctrl+K Ctrl+Right" },
+    { label: "Focus Up Pane", action: () => focusAdjacentPane("up"), hint: "Ctrl+K Ctrl+Up" },
+    { label: "Focus Down Pane", action: () => focusAdjacentPane("down"), hint: "Ctrl+K Ctrl+Down" },
+    { label: "Close Pane", action: () => closePane(), hint: "Ctrl+K Ctrl+W" },
     ...THEMES.map((t) => ({
       label: `Theme: ${t.name}`,
       action: () => setThemeId(t.id),
