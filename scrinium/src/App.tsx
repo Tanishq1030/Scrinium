@@ -872,8 +872,7 @@ export default function App() {
         ? { path: trimmed, line: reveal.line, column: reveal.column }
         : null;
 
-      const existingGroup = findGroupForPath(trimmed);
-      const existing = existingGroup?.tabs.find((t) => t.path === trimmed);
+      const existing = tabs.find((t) => t.path === trimmed);
       if (existing) {
         if (
           revealTarget &&
@@ -881,16 +880,14 @@ export default function App() {
           existing.viewMode === "preview"
         ) {
           // Search results target source positions, so flip SVG tabs to source.
-          addTabToGroup(
-            { ...existing, viewMode: "source" },
-            existingGroup ?? undefined
+          setTabs((prev) =>
+            prev.map((t) =>
+              t.id === existing.id ? { ...t, viewMode: "source" } : t
+            )
           );
         }
         queueReveal(revealTarget);
-        if (existingGroup) {
-          setGroupActiveTab(existingGroup.id, existing.id);
-          setFocusedLeafId(existingGroup.id);
-        }
+        setActiveTabId(existing.id);
         return;
       }
 
@@ -907,11 +904,11 @@ export default function App() {
           dirty: false,
           pinned: false,
         };
-        addTabToGroup(previewTab);
+        setTabs((prev) =>
+          prev.some((t) => t.path === trimmed) ? prev : [...prev, previewTab]
+        );
         queueReveal(null);
-        if (focusedGroup) {
-          setGroupActiveTab(focusedGroup.id, previewTab.id);
-        }
+        setActiveTabId(previewTab.id);
         return;
       }
 
@@ -929,25 +926,23 @@ export default function App() {
           dirty: false,
           pinned: false,
         };
-        addTabToGroup(newTab);
+        setTabs((prev) =>
+          prev.some((t) => t.path === trimmed) ? prev : [...prev, newTab]
+        );
         queueReveal(revealTarget);
-        if (focusedGroup) {
-          setGroupActiveTab(focusedGroup.id, newTab.id);
-        }
+        setActiveTabId(newTab.id);
       } catch {
         // Unknown extensions may still be binary (not valid UTF-8). Open a
         // read-only preview instead of failing silently.
         const fallbackTab = previewOnlyTab(trimmed, "binary");
-        addTabToGroup(fallbackTab);
+        setTabs((prev) =>
+          prev.some((t) => t.path === trimmed) ? prev : [...prev, fallbackTab]
+        );
         queueReveal(null);
-        if (focusedGroup) {
-          setGroupActiveTab(focusedGroup.id, fallbackTab.id);
-        }
+        setActiveTabId(fallbackTab.id);
       }
     },
-    // addTabToGroup and findGroupForPath are stable module-level functions
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allLeafGroups, focusedGroup, queueReveal]
+    [tabs, queueReveal]
   );
 
   function markSearchCriteriaChanged() {
